@@ -132,6 +132,27 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
       [{ file: "constraints.txt", requirement: "==1.2.4", groups: [], source: nil }]
     end
     let(:requires_dist) { ["django==1.2.4", "idna>=2.5"] }
+    let(:pin_formats) do
+      {
+        "requests==2.31.0 --hash=sha256:abc" => "2.31.0",
+        "requests==2.31.0 --hash sha256:abc" => "2.31.0",
+        "requests==2.31.0 \\\n  --hash=sha256:abc \\\n  --hash=sha256:def" => "2.31.0",
+        "requests \\\n  ==2.31.0" => "2.31.0",
+        "requests==2.\\\n31.0" => "2.31.0",
+        "requests==2.31.0 \\\r\n  --hash=sha256:abc" => "2.31.0",
+        "requests (==2.31.0)" => "2.31.0",
+        "requests ( == 2.31.0 )" => "2.31.0",
+        "requests===2.31.0" => "2.31.0",
+        "requests ( === 2.31.0 ) --hash=sha256:abc" => "2.31.0",
+        "requests===2.31.0 \\\n  --hash=sha256:abc" => "2.31.0",
+        "requests===2.31.0-legacy" => "2.31.0-legacy",
+        "requests===legacy/build?revision=1" => "legacy/build?revision=1",
+        "requests==0!2.31.0" => "0!2.31.0",
+        "requests==2.31.0+local_build" => "2.31.0+local_build",
+        "requests==2.31.0; python_version >= '3.10' --hash=sha256:abc" => "2.31.0",
+        "# comment ending in a backslash \\\nrequests==2.31.0" => "2.31.0"
+      }
+    end
 
     before do
       stub_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/")
@@ -140,6 +161,126 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
 
     it "blocks candidates that conflict with an exact pin in the same constraints file" do
       expect(latest_resolvable_version).to be_nil
+    end
+
+    it "checks each supported pin format before accepting an incompatible update", :aggregate_failures do
+      pin_formats.each do |pin, version|
+        constraints_file.content = "django==1.2.4\n#{pin}\n"
+        stub_request(:get, "https://pypi.org/pypi/requests/#{URI.encode_www_form_component(version)}/json/")
+          .to_return(status: 200, body: { info: { requires_dist: requires_dist } }.to_json)
+        pin_resolver = described_class.new(
+          dependency: dependency,
+          dependency_files: dependency_files,
+          credentials: credentials,
+          ignored_versions: ignored_versions,
+          security_advisories: security_advisories
+        )
+
+        expect(pin_resolver.latest_resolvable_version).to be_nil, "Expected #{pin.inspect} to block the update"
+      end
+    end
+
+    it "does not request metadata for wildcard, invalid version, or lower-bound constraints" do
+      ["requests==2.31.*", "requests==2.31.0-legacy", "requests>=2.31.0"].each do |pin|
+        constraints_file.content = "django==1.2.4\n#{pin}\n"
+        pin_resolver = described_class.new(
+          dependency: dependency,
+          dependency_files: dependency_files,
+          credentials: credentials,
+          ignored_versions: ignored_versions,
+          security_advisories: security_advisories
+        )
+
+        expect(pin_resolver.latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
+      end
+      expect(a_request(:get, %r{https://pypi.org/pypi/requests/})).not_to have_been_made
+    end
+
+    it "shares raw metadata between resolvers but applies each target's requirements" do
+      constraints_file.content = "requests==2.31.0\n"
+      version_finder = instance_double(
+        Dependabot::Python::UpdateChecker::LatestVersionFinder,
+        latest_version: Dependabot::Python::Version.new("3.2.4")
+      )
+      allow(Dependabot::Python::UpdateChecker::LatestVersionFinder).to receive(:new).and_return(version_finder)
+      stub_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/")
+        .to_return(status: 200, body: { info: { requires_dist: ["django==1.2.4", "idna>=1"] } }.to_json)
+      other_dependency = Dependabot::Dependency.new(
+        name: "idna",
+        version: "1.2.4",
+        requirements: dependency_requirements,
+        package_manager: "pip"
+      )
+      other_resolver = described_class.new(
+        dependency: other_dependency,
+        dependency_files: dependency_files,
+        credentials: credentials,
+        ignored_versions: ignored_versions,
+        security_advisories: security_advisories
+      )
+
+      expect(latest_resolvable_version).to be_nil
+      expect(other_resolver.latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
+      expect(a_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/")).to have_been_made.once
+    end
+
+    it "does not share cached metadata across credential scopes" do
+      stub_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/")
+        .to_return(
+          { status: 200, body: { info: { requires_dist: ["django==1.2.4"] } }.to_json },
+          { status: 200, body: { info: { requires_dist: ["django>=1"] } }.to_json }
+        )
+      other_resolver = described_class.new(
+        dependency: dependency,
+        dependency_files: dependency_files,
+        credentials: [],
+        ignored_versions: ignored_versions,
+        security_advisories: security_advisories
+      )
+
+      expect(latest_resolvable_version).to be_nil
+      expect(other_resolver.latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
+    end
+
+    it "does not reuse metadata from a different registry" do
+      version_finder = instance_double(
+        Dependabot::Python::UpdateChecker::LatestVersionFinder,
+        latest_version: Dependabot::Python::Version.new("3.2.4")
+      )
+      allow(Dependabot::Python::UpdateChecker::LatestVersionFinder).to receive(:new).and_return(version_finder)
+      registry_finder = instance_double(Dependabot::Python::Package::PackageRegistryFinder)
+      allow(Dependabot::Python::Package::PackageRegistryFinder).to receive(:new).and_return(registry_finder)
+      allow(registry_finder).to receive(:registry_urls).and_return(
+        ["https://pypi.org/simple/"], ["https://other.example/simple/"]
+      )
+      stub_request(:get, "https://other.example/pypi/requests/2.31.0/json/")
+        .to_return(status: 200, body: { info: { requires_dist: ["django>=1"] } }.to_json)
+      other_resolver = described_class.new(
+        dependency: dependency,
+        dependency_files: dependency_files,
+        credentials: credentials,
+        ignored_versions: ignored_versions,
+        security_advisories: security_advisories
+      )
+
+      expect(latest_resolvable_version).to be_nil
+      expect(other_resolver.latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
+      expect(a_request(:get, "https://other.example/pypi/requests/2.31.0/json/")).to have_been_made.once
+    end
+
+    it "does not cache failed registry responses across resolvers" do
+      stub_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/")
+        .to_return({ status: 503 }, { status: 200, body: { info: { requires_dist: [] } }.to_json })
+      other_resolver = described_class.new(
+        dependency: dependency,
+        dependency_files: dependency_files,
+        credentials: credentials,
+        ignored_versions: ignored_versions,
+        security_advisories: security_advisories
+      )
+
+      expect(latest_resolvable_version).to be_nil
+      expect(other_resolver.latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
     end
 
     context "when the pinned package requires the dependency in parentheses" do

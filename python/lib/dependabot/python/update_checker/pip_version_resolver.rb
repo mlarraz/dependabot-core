@@ -2,8 +2,11 @@
 # frozen_string_literal: true
 
 require "json"
+require "digest"
 require "pathname"
 require "toml-rb"
+require "uri"
+require "weakref"
 require "sorbet-runtime"
 require "excon"
 require "dependabot/registry_client"
@@ -15,6 +18,8 @@ require "dependabot/python/update_checker/latest_version_finder"
 require "dependabot/python/file_parser/python_requirement_parser"
 require "dependabot/python/file_parser/pyproject_document"
 require "dependabot/python/marker_evaluator"
+require "dependabot/python/requirement_parser"
+require "dependabot/python/version"
 
 module Dependabot
   module Python
@@ -24,6 +29,35 @@ module Dependabot
       # rubocop:disable-next Metrics/ClassLength
       class PipVersionResolver
         extend T::Sig
+
+        MetadataCache = T.type_alias { T::Hash[String, String] }
+        @metadata_caches = T.let({}, T::Hash[Integer, [WeakRef, MetadataCache]])
+        @metadata_cache_mutex = T.let(Mutex.new, Thread::Mutex)
+
+        sig { params(credentials: T::Array[Dependabot::Credential], url: String).returns(Excon::Response) }
+        def self.fetch_metadata(credentials:, url:)
+          credential_scope = credentials.map do |credential|
+            [credential.to_h, credential.scope, credential.replaces_base?]
+          end
+          key = Digest::SHA256.hexdigest(JSON.generate([url, credential_scope]))
+          @metadata_cache_mutex.synchronize do
+            @metadata_caches.delete_if { |_, (scope, _)| !T.cast(scope.weakref_alive?, T.nilable(T::Boolean)) }
+            scope_id = credentials.object_id
+            scope = @metadata_caches[scope_id]
+            unless scope && T.cast(scope[0].__getobj__, T::Array[Dependabot::Credential]).equal?(credentials)
+              scope = [WeakRef.new(credentials), {}]
+              @metadata_caches[scope_id] = scope
+            end
+
+            cache = scope[1]
+            cached = cache[key]
+            return Excon::Response.new(status: 200, body: cached) if cached
+
+            response = Dependabot::RegistryClient.get(url: url)
+            cache[key] = response.body if response.status == 200
+            response
+          end
+        end
 
         sig do
           params(
@@ -199,12 +233,8 @@ module Dependabot
 
         sig { params(file: Dependabot::DependencyFile).returns(T::Array[[String, String]]) }
         def pinned_dependencies_for_constraints_file(file)
-          (file.content || "").each_line.filter_map do |line|
-            entry = line.strip.sub(/(?:\A|\s)#.*\z/, "").strip
-            next if entry.empty? || entry.start_with?("-")
-
-            pinned_dependency_from(entry)
-          end
+          content = (file.content || "").lines.reject { |line| line.lstrip.start_with?("#") }.join
+          content.gsub(/\\\r?\n/, "").each_line.filter_map { |line| pinned_dependency_from(line) }
         end
 
         sig { returns(T::Array[[String, String]]) }
@@ -236,19 +266,26 @@ module Dependabot
 
         sig { params(entry: String).returns(T.nilable([String, String])) }
         def pinned_dependency_from(entry)
-          requirement_string, marker = split_requirement_and_marker(entry)
-          return nil unless marker_satisfied_for_python?(marker)
-          return nil if requirement_string.nil? || requirement_string.empty?
-
-          parsed = requirement_string.match(
-            /\A(?<name>[A-Za-z0-9][A-Za-z0-9._\-]*)(?:\[[^\]]+\])?\s*==\s*(?<version>[^\s]+)\z/
+          parsed = entry.strip.match(
+            /\A#{RequirementParser::NAME_WITH_EXTRAS}\s*
+              (?<requirements>\(\s*===?\s*[^\s()]+\s*\)|===?\s*[^\s;\#]+)
+              \s*(;\s*(?<markers>#{RequirementParser::MARKER_EXPR}))?
+              \s*(?:--hash(?:=|\s+)\S+\s*)*(?:\#.*)?\z/xo
           )
           return nil unless parsed
+          return nil unless marker_satisfied_for_python?(parsed[:markers])
+
+          requirement = T.must(parsed[:requirements]).delete_prefix("(").delete_suffix(")").strip
+          pin = requirement.match(/\A(?<operator>===|==)\s*(?<version>\S+)\z/)
+          return nil unless pin
+
+          version = T.must(pin[:version])
+          return nil unless pin[:operator] == "===" || Python::Version.correct?(version)
 
           dep_name = NameNormaliser.normalise(T.must(parsed[:name]))
           return nil if dep_name == NameNormaliser.normalise(dependency.name)
 
-          [dep_name, T.must(parsed[:version])]
+          [dep_name, version]
         end
 
         sig { returns(T::Array[Dependabot::DependencyFile]) }
@@ -325,8 +362,8 @@ module Dependabot
           saw_not_found = T.let(false, T::Boolean)
 
           registry_json_urls.each do |registry_url|
-            url = "#{registry_url}#{name}/#{version}/json/"
-            response = Dependabot::RegistryClient.get(url: url)
+            url = "#{registry_url}#{name}/#{URI.encode_www_form_component(version)}/json/"
+            response = self.class.fetch_metadata(credentials: credentials, url: url)
             return [response, true] if response.status == 200
 
             if response.status == 404
