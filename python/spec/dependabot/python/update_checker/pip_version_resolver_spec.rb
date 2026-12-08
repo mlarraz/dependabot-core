@@ -109,6 +109,70 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
     end
   end
 
+  describe "#latest_resolvable_version with pins declared in a constraints file" do
+    subject(:latest_resolvable_version) { resolver.latest_resolvable_version }
+
+    let(:dependency_files) { [constraints_file, python_version_file] }
+    let(:constraints_file) do
+      Dependabot::DependencyFile.new(
+        name: "constraints.txt",
+        content: constraints_content
+      )
+    end
+    let(:constraints_content) do
+      <<~TXT
+        # pinned by pip-compile
+        django==1.2.4
+        requests==2.31.0  # pinned requirement
+        -c other-constraints.txt
+        idna>=2
+      TXT
+    end
+    let(:dependency_requirements) do
+      [{ file: "constraints.txt", requirement: "==1.2.4", groups: [], source: nil }]
+    end
+    let(:requires_dist) { ["django==1.2.4", "idna>=2.5"] }
+
+    before do
+      stub_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/")
+        .to_return(status: 200, body: { info: { requires_dist: requires_dist } }.to_json)
+    end
+
+    it "blocks candidates that conflict with an exact pin in the same constraints file" do
+      expect(latest_resolvable_version).to be_nil
+    end
+
+    context "when the pinned package requires the dependency in parentheses" do
+      let(:requires_dist) { ["django (==1.2.4)"] }
+
+      it { is_expected.to be_nil }
+    end
+
+    context "when the pinned package allows the candidate" do
+      let(:requires_dist) { ["django>=1.2", "idna==99"] }
+
+      it { is_expected.to eq(Gem::Version.new("3.2.4")) }
+    end
+
+    context "when the pinned package only requires the dependency for an unrelated marker" do
+      let(:requires_dist) { ["django==1.2.4; extra == 'legacy'"] }
+
+      it { is_expected.to eq(Gem::Version.new("3.2.4")) }
+    end
+
+    context "when the dependency is not declared in a constraints file" do
+      let(:dependency_files) { [requirements_file, python_version_file] }
+      let(:requirements_file) do
+        Dependabot::DependencyFile.new(name: "requirements.txt", content: constraints_content)
+      end
+      let(:dependency_requirements) do
+        [{ file: "requirements.txt", requirement: "==1.2.4", groups: [], source: nil }]
+      end
+
+      it { is_expected.to eq(Gem::Version.new("3.2.4")) }
+    end
+  end
+
   describe "#latest_resolvable_version_with_no_unlock" do
     subject { resolver.latest_resolvable_version_with_no_unlock }
 

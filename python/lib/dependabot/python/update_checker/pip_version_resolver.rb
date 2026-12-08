@@ -69,7 +69,7 @@ module Dependabot
         def latest_resolvable_version
           candidate = latest_version_finder.latest_version(language_version: language_version_manager.python_version)
           return candidate if candidate.nil?
-          return candidate if compatible_with_pinned_pyproject_dependencies?(candidate)
+          return candidate if compatible_with_pinned_dependencies?(candidate)
 
           nil
         end
@@ -85,7 +85,7 @@ module Dependabot
           candidate = latest_version_finder
                       .lowest_security_fix_version(language_version: language_version_manager.python_version)
           return candidate if candidate.nil?
-          return candidate if compatible_with_pinned_pyproject_dependencies?(candidate)
+          return candidate if compatible_with_pinned_dependencies?(candidate)
 
           nil
         end
@@ -143,11 +143,13 @@ module Dependabot
         end
 
         sig { params(candidate: Dependabot::Version).returns(T::Boolean) }
-        def compatible_with_pinned_pyproject_dependencies?(candidate)
+        def compatible_with_pinned_dependencies?(candidate)
           return true unless constraints_dependency?
 
-          pinned_dependencies = pinned_pyproject_dependencies
-          return false if pinned_dependencies.none? && pyproject_scope_ambiguous_for_constraints?
+          pyproject_pins = pinned_pyproject_dependencies
+          return false if pyproject_pins.none? && pyproject_scope_ambiguous_for_constraints?
+
+          pinned_dependencies = (pyproject_pins + pinned_constraints_file_dependencies).uniq
           return true if pinned_dependencies.none?
 
           pinned_dependencies.all? do |name, version|
@@ -173,9 +175,35 @@ module Dependabot
         sig { returns(T::Boolean) }
         def constraints_dependency?
           normalized_requirement_files.any? do |raw_file, normalized_file|
-            constraints_files.include?(normalized_file) ||
-              (File.dirname(raw_file) == "." && constraints_file_basenames.include?(File.basename(normalized_file))) ||
-              File.basename(normalized_file).start_with?("constraints")
+            constraints_file?(raw_file, normalized_file)
+          end
+        end
+
+        sig { params(raw_file: String, normalized_file: String).returns(T::Boolean) }
+        def constraints_file?(raw_file, normalized_file)
+          constraints_files.include?(normalized_file) ||
+            (File.dirname(raw_file) == "." && constraints_file_basenames.include?(File.basename(normalized_file))) ||
+            File.basename(normalized_file).start_with?("constraints")
+        end
+
+        sig { returns(T::Array[[String, String]]) }
+        def pinned_constraints_file_dependencies
+          constraints_file_names = normalized_requirement_files.filter_map do |raw_file, normalized_file|
+            normalized_file if constraints_file?(raw_file, normalized_file)
+          end
+
+          dependency_files.select { |file| constraints_file_names.include?(normalize_path(file.name)) }
+                          .flat_map { |file| pinned_dependencies_for_constraints_file(file) }
+                          .uniq
+        end
+
+        sig { params(file: Dependabot::DependencyFile).returns(T::Array[[String, String]]) }
+        def pinned_dependencies_for_constraints_file(file)
+          (file.content || "").each_line.filter_map do |line|
+            entry = line.strip.sub(/(?:\A|\s)#.*\z/, "").strip
+            next if entry.empty? || entry.start_with?("-")
+
+            pinned_dependency_from(entry)
           end
         end
 
@@ -202,20 +230,25 @@ module Dependabot
         sig { params(pyproject: Dependabot::DependencyFile).returns(T::Array[[String, String]]) }
         def pinned_pyproject_dependencies_for(pyproject)
           pyproject_document_for(pyproject).pip_dependencies.filter_map do |entry|
-            requirement_string, marker = split_requirement_and_marker(entry)
-            next unless marker_satisfied_for_python?(marker)
-            next if requirement_string.nil? || requirement_string.empty?
-
-            parsed = requirement_string.match(
-              /\A(?<name>[A-Za-z0-9][A-Za-z0-9._\-]*)(?:\[[^\]]+\])?\s*==\s*(?<version>[^\s]+)\z/
-            )
-            next unless parsed
-
-            dep_name = NameNormaliser.normalise(T.must(parsed[:name]))
-            next if dep_name == NameNormaliser.normalise(dependency.name)
-
-            [dep_name, T.must(parsed[:version])]
+            pinned_dependency_from(entry)
           end
+        end
+
+        sig { params(entry: String).returns(T.nilable([String, String])) }
+        def pinned_dependency_from(entry)
+          requirement_string, marker = split_requirement_and_marker(entry)
+          return nil unless marker_satisfied_for_python?(marker)
+          return nil if requirement_string.nil? || requirement_string.empty?
+
+          parsed = requirement_string.match(
+            /\A(?<name>[A-Za-z0-9][A-Za-z0-9._\-]*)(?:\[[^\]]+\])?\s*==\s*(?<version>[^\s]+)\z/
+          )
+          return nil unless parsed
+
+          dep_name = NameNormaliser.normalise(T.must(parsed[:name]))
+          return nil if dep_name == NameNormaliser.normalise(dependency.name)
+
+          [dep_name, T.must(parsed[:version])]
         end
 
         sig { returns(T::Array[Dependabot::DependencyFile]) }
@@ -503,13 +536,14 @@ module Dependabot
           return nil if package_requirement.nil?
 
           match = package_requirement.match(
-            /\A(?<name>[A-Za-z0-9][A-Za-z0-9._\-]*)(?:\[[^\]]+\])?\s*(?:\((?<requirement>[^)]*)\))?\z/
+            /\A(?<name>[A-Za-z0-9][A-Za-z0-9._\-]*)(?:\[[^\]]+\])?\s*
+              (?:\((?<parenthesised>[^)]*)\)|(?<bare>[<>=!~].*))?\z/x
           )
           return nil unless match
 
           return nil unless NameNormaliser.normalise(T.must(match[:name])) == NameNormaliser.normalise(dependency.name)
 
-          match[:requirement]&.strip
+          (match[:parenthesised] || match[:bare])&.strip
         end
 
         sig { params(requirement_string: String).returns([T.nilable(String), T.nilable(String)]) }
