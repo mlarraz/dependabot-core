@@ -27,11 +27,23 @@ module Dependabot
       require_relative "update_checker/security_update_ref"
       require_relative "update_checker/tag_ref_resolver"
       require_relative "update_checker/version_comparator"
+      require_relative "update_checker/date_tag_ref_resolver"
 
       sig { override.returns(T.nilable(T.any(String, Gem::Version))) }
       def latest_version
         @latest_version ||= T.let(
-          T.must(latest_version_finder).latest_release_version,
+          begin
+            finder = T.must(latest_version_finder)
+            latest = finder.latest_release_version
+            selected_tag = if latest.is_a?(String)
+                             date_tag_ref_resolver.latest_date_tag_for_unpinned_sha(
+                               git_commit_checker,
+                               finder,
+                               finder.latest_version_tag
+                             )
+                           end
+            selected_tag&.version || latest
+          end,
           T.nilable(T.any(String, Gem::Version))
         )
       end
@@ -355,8 +367,8 @@ module Dependabot
 
         latest = latest_release_for_unpinned_sha(source_checker, finder)
         if latest
-          date_tag_selected, date_tag_commit = latest_commit_for_date_tag(source_checker, finder, latest_tag)
-          return date_tag_commit if date_tag_selected
+          selected_tag = date_tag_ref_resolver.latest_date_tag_for_unpinned_sha(source_checker, finder, latest_tag)
+          return date_tag_ref_resolver.latest_date_tag_commit(source_checker, selected_tag) if selected_tag
 
           return if version_comparator.downgrade_commit?(latest, latest_tag.tag, source_checker)
 
@@ -367,7 +379,7 @@ module Dependabot
         return if finder.version_without_release_tag?(new_tag)
         return if new_tag && version_comparator.downgrade?(new_tag, nil, source_checker)
 
-        return new_tag&.commit_sha if tag_resolvable_sha?(source_checker, new_tag)
+        return new_tag&.commit_sha if date_tag_ref_resolver.tag_resolvable_sha?(source_checker, new_tag)
 
         latest_commit_for_pinned_ref
       end
@@ -383,51 +395,19 @@ module Dependabot
         latest if latest.is_a?(String)
       end
 
-      sig do
-        params(
-          source_checker: Dependabot::GitCommitChecker,
-          finder: LatestVersionFinder,
-          latest_tag: Dependabot::GitTagDetails
-        )
-          .returns([T::Boolean, T.nilable(String)])
-      end
-      def latest_commit_for_date_tag(source_checker, finder, latest_tag)
-        return [false, nil] unless version_comparator.date_tag?(latest_tag.tag)
-
-        selected_tag = finder.latest_date_tag_respecting_cooldown
-        return [false, nil] unless selected_tag
-        return [false, nil] unless tag_resolvable_sha?(source_checker, selected_tag)
-
-        current_ref = source_checker.dependency_source_details&.ref
-        return [true, current_ref] if current_ref &&
-                                      version_comparator.same_commit?(current_ref, selected_tag.commit_sha)
-        return [true, nil] if version_comparator.downgrade?(selected_tag, nil, source_checker)
-
-        [true, selected_tag.commit_sha]
-      end
-
-      sig do
-        params(
-          source_checker: Dependabot::GitCommitChecker,
-          tag: T.nilable(Dependabot::GitTagDetails)
-        ).returns(T::Boolean)
-      end
-      def tag_resolvable_sha?(source_checker, tag)
-        return true if source_checker.local_tag_for_pinned_sha
-
-        ref = source_checker.dependency_source_details&.ref
-        !!(
-          ref && tag &&
-            (version_comparator.ref_has_version_tag?(ref, tag.tag, source_checker) ||
-              version_comparator.version_for_current_ref(ref, tag.tag, source_checker))
-        )
-      end
-
       sig { returns(VersionComparator) }
       def version_comparator
         @version_comparator ||= T.let(
           VersionComparator.new(git_metadata_fetcher: git_metadata_fetcher),
           T.nilable(VersionComparator)
+        )
+      end
+
+      sig { returns(DateTagRefResolver) }
+      def date_tag_ref_resolver
+        @date_tag_ref_resolver ||= T.let(
+          DateTagRefResolver.new(version_comparator: version_comparator),
+          T.nilable(DateTagRefResolver)
         )
       end
 

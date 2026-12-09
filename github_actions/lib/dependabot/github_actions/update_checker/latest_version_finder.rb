@@ -149,10 +149,9 @@ module Dependabot
 
           @latest_date_tag_respecting_cooldown = T.let(
             begin
-              latest_tag = available_latest_version_tag
-              if latest_release_version.is_a?(String) && latest_tag && date_tag?(latest_tag.tag)
-                version = cooldown_filter(latest_tag.version)
-                tag_for_version(version) if version.is_a?(Dependabot::Version)
+              if latest_release_version.is_a?(String)
+                latest_tag = available_latest_version_tag
+                latest_tag if latest_tag && date_tag?(latest_tag.tag)
               end
             end,
             T.nilable(Dependabot::GitTagDetails)

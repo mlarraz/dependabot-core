@@ -2460,6 +2460,12 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
             "0000"
           ].join
         end
+        let(:git_metadata_fetcher) do
+          Dependabot::GitMetadataFetcher.new(
+            url: dependency_source.fetch(:url),
+            credentials: credentials
+          )
+        end
         let(:git_helper) do
           double(git_commit_checker: source_checker, git_commit_checker_for: source_checker)
         end
@@ -2473,17 +2479,62 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
           allow(Dependabot::GithubActions::ContainingBranchFinder).to receive(:find).and_return("main")
           allow(Dependabot::GithubActions::RepositoryCloner).to receive(:clone)
           allow(Dir).to receive(:chdir).and_yield
+          allow(git_metadata_fetcher).to receive(:refs_for_tag_with_detail).and_return([])
+          allow(checker).to receive(:git_metadata_fetcher).and_return(git_metadata_fetcher)
           allow(checker).to receive_messages(
             git_helper: git_helper,
             latest_version: Dependabot::GithubActions::Version.new("20250101")
           )
-          allow(checker).to receive(:git_metadata_fetcher).and_call_original
           allow(checker).to receive(:latest_version_finder).and_call_original
+        end
+
+        context "when the date-tag SHA release has passed cooldown filtering" do
+          let(:latest_date_tag) do
+            Dependabot::GitTagDetails.new(
+              tag: "20250101",
+              version: Dependabot::GithubActions::Version.new("20250101"),
+              commit_sha: candidate_commit
+            )
+          end
+          let(:finder) do
+            Dependabot::GithubActions::UpdateChecker::LatestVersionFinder.new(
+              dependency: dependency,
+              dependency_files: [],
+              credentials: credentials,
+              ignored_versions: ignored_versions,
+              security_advisories: security_advisories,
+              raise_on_ignored: raise_on_ignored,
+              cooldown_options: Dependabot::Package::ReleaseCooldownOptions.new(default_days: 7),
+              git_metadata_fetcher: git_metadata_fetcher
+            )
+          end
+
+          before do
+            allow(finder).to receive_messages(
+              latest_release_version: branch_head,
+              available_latest_version_tag: latest_date_tag
+            )
+          end
+
+          it "does not apply cooldown filtering again to the date tag" do
+            expect(finder).not_to receive(:cooldown_filter)
+
+            expect(finder.latest_date_tag_respecting_cooldown).to eq(latest_date_tag)
+          end
         end
 
         it "selects the date-tag commit instead of the containing branch head" do
           expect(updated_requirements.first.source_string("ref")).to eq(candidate_commit)
           expect(updated_requirements.first.source_string("ref")).not_to eq(branch_head)
+          expect(git_metadata_fetcher).not_to have_received(:refs_for_tag_with_detail)
+        end
+
+        context "when the latest version is queried" do
+          before { allow(checker).to receive(:latest_version).and_call_original }
+
+          it "reports the version of the date-tagged commit it selects" do
+            expect(checker.latest_version).to eq(Gem::Version.new("20250101"))
+          end
         end
 
         context "when the newer date tag is ignored" do
@@ -2491,6 +2542,80 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
 
           it "does not update to the containing branch head" do
             expect(updated_requirements.first.source_string("ref")).to eq(reference)
+          end
+        end
+
+        context "when a numeric ref is both a date version and an abbreviated SHA" do
+          let(:reference) { "20250101" }
+          let(:current_commit) { "#{reference}#{'a' * 32}" }
+          let(:candidate_commit) { "b" * 40 }
+          let(:branch_head) { "d" * 40 }
+          let(:dependency_version) { nil }
+          let(:options) { { github_actions_pin_to_sha: true } }
+          let(:dependency) do
+            Dependabot::Dependency.new(
+              name: dependency_name,
+              version: nil,
+              package_manager: "github_actions",
+              requirements: [{
+                requirement: nil,
+                groups: [],
+                file: ".github/workflows/workflow.yml",
+                source: dependency_source,
+                metadata: { declaration_string: "#{dependency_name}@#{reference}" }
+              }]
+            )
+          end
+          let(:upload_pack_body) do
+            pkt_line = ->(line) { format("%04x", line.bytesize + 4) + line }
+            [
+              pkt_line.call("# service=git-upload-pack\n"),
+              "0000",
+              pkt_line.call(
+                "#{branch_head} HEAD\0multi_ack thin-pack side-band side-band-64k ofs-delta " \
+                "symref=HEAD:refs/heads/main\n"
+              ),
+              pkt_line.call("#{branch_head} refs/heads/main\n"),
+              pkt_line.call("#{current_commit} refs/tags/20240101\n"),
+              pkt_line.call("#{candidate_commit} refs/tags/20240201\n"),
+              "0000"
+            ].join
+          end
+          let(:git_metadata_fetcher) do
+            Dependabot::GitMetadataFetcher.new(
+              url: dependency_source.fetch(:url),
+              credentials: credentials
+            )
+          end
+          let(:git_helper) do
+            Dependabot::GithubActions::Helpers::Githelper.new(
+              dependency: dependency,
+              credentials: credentials,
+              ignored_versions: ignored_versions,
+              raise_on_ignored: raise_on_ignored,
+              git_metadata_fetcher: git_metadata_fetcher
+            )
+          end
+
+          before do
+            stub_request(:get, service_pack_url).to_return(
+              status: 200,
+              body: upload_pack_body,
+              headers: { "content-type" => "application/x-git-upload-pack-advertisement" }
+            )
+            allow(git_metadata_fetcher).to receive(:refs_for_tag_with_detail).and_return([])
+            allow(checker).to receive_messages(
+              git_helper: git_helper,
+              git_metadata_fetcher: git_metadata_fetcher
+            )
+          end
+
+          it "uses the real GitCommitChecker classification in the public update path" do
+            source_checker = git_helper.git_commit_checker
+
+            expect(source_checker.pinned_ref_looks_like_version?).to be(true)
+            expect(source_checker.pinned_ref_looks_like_commit_sha?).to be(true)
+            expect(updated_requirements.first.source_string("ref")).to eq(candidate_commit)
           end
         end
       end
