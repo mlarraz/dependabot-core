@@ -21,13 +21,16 @@ module Dependabot
           params(
             dependency_files: T::Array[Dependabot::DependencyFile],
             credentials: T::Array[Dependabot::Credential],
-            dependency: Dependabot::Dependency
+            dependency: Dependabot::Dependency,
+            additional_requirement_files: T.nilable(T::Array[Dependabot::DependencyFile])
           ).void
         end
-        def initialize(dependency_files:, credentials:, dependency:)
+        def initialize(dependency_files:, credentials:, dependency:, additional_requirement_files: nil)
           @dependency_files = dependency_files
           @credentials      = credentials
           @dependency       = dependency
+          @additional_requirement_files =
+            T.let(additional_requirement_files || [], T::Array[Dependabot::DependencyFile])
         end
 
         sig { returns(T::Array[String]) }
@@ -59,6 +62,9 @@ module Dependabot
         sig { returns(T::Array[Dependabot::Credential]) }
         attr_reader :credentials
 
+        sig { returns(T::Array[Dependabot::DependencyFile]) }
+        attr_reader :additional_requirement_files
+
         sig { returns(String) }
         def main_index_url
           url =
@@ -76,7 +82,7 @@ module Dependabot
         def requirement_file_index_urls
           urls = T.let({ main: nil, extra: [] }, UrlsHash)
 
-          requirements_files.each do |file|
+          (requirements_files + additional_requirement_files).uniq.each do |file|
             content = T.must(file.content)
             if content.match?(/^--index-url\s+['"]?([^\s'"]+)['"]?/)
               urls[:main] =

@@ -269,13 +269,16 @@ module Dependabot
 
         sig { returns(T::Array[[String, String]]) }
         def pinned_constraints_file_dependencies
+          dependency_constraint_files.flat_map { |file| pinned_dependencies_for_constraints_file(file) }.uniq
+        end
+
+        sig { returns(T::Array[Dependabot::DependencyFile]) }
+        def dependency_constraint_files
           constraints_file_names = normalized_requirement_files.filter_map do |raw_file, normalized_file|
             normalized_file if constraints_file?(raw_file, normalized_file)
           end
 
           dependency_files.select { |file| constraints_file_names.include?(normalize_path(file.name)) }
-                          .flat_map { |file| pinned_dependencies_for_constraints_file(file) }
-                          .uniq
         end
 
         sig { params(file: Dependabot::DependencyFile).returns(T::Array[[String, String]]) }
@@ -346,7 +349,9 @@ module Dependabot
 
         sig { params(entry: String).returns(String) }
         def strip_pin_options(entry)
-          entry.gsub(/'[^']*'|"[^"]*"|(?:\A|\s+)(?:--hash(?:=|\s+)\S+|\#.*$)/) do |token|
+          entry.gsub(
+            /'[^']*'|"[^"]*"|(?:\A|\s+)(?:--(?:hash|(?:no|only)-binary)(?:=|\s+)\S+|\#.*$)/
+          ) do |token|
             token.start_with?("'", '"') ? token : ""
           end
         end
@@ -453,7 +458,8 @@ module Dependabot
           package_registry_urls = Package::PackageRegistryFinder.new(
             dependency_files: dependency_files,
             credentials: credentials,
-            dependency: dependency
+            dependency: dependency,
+            additional_requirement_files: dependency_constraint_files
           ).registry_urls
 
           @registry_json_urls =
@@ -525,16 +531,44 @@ module Dependabot
           requirement_paths = requirement_files_for_dependency
           directories = requirement_file_directories
 
-          dependency_files.select do |file|
-            next false unless requirements_manifest_file?(file)
+          dependency_files.flat_map do |file|
+            next [] unless requirements_manifest_file?(file)
 
-            normalized_name = normalize_path(file.name)
-
-            requirement_paths.include?(normalized_name) ||
-              directories.include?(File.dirname(normalized_name)) ||
-              with_nested_constraints(requirement_constraints_from_file(file))
-                .any? { |path| requirement_paths.include?(path) }
+            included_files = included_requirement_files(file)
+            if requirement_files_match_dependency?(
+              file: file,
+              included_files: included_files,
+              requirement_paths: requirement_paths,
+              directories: directories
+            )
+              included_files
+            else
+              []
+            end
           end
+          .uniq
+        end
+
+        sig do
+          params(
+            file: Dependabot::DependencyFile,
+            included_files: T::Array[Dependabot::DependencyFile],
+            requirement_paths: T::Array[String],
+            directories: T::Array[String]
+          ).returns(T::Boolean)
+        end
+        def requirement_files_match_dependency?(file:, included_files:, requirement_paths:, directories:)
+          normalized_name = normalize_path(file.name)
+          return true if requirement_paths.include?(normalized_name) ||
+                         directories.include?(File.dirname(normalized_name))
+
+          included_paths = included_files.map { |included_file| normalize_path(included_file.name) }
+          return true if included_paths.any? { |path| requirement_paths.include?(path) }
+
+          declared_constraints = included_files.flat_map do |included_file|
+            requirement_constraints_from_file(included_file)
+          end
+          with_nested_constraints(declared_constraints).any? { |path| requirement_paths.include?(path) }
         end
 
         sig { params(file: Dependabot::DependencyFile).returns(T::Boolean) }
@@ -583,7 +617,7 @@ module Dependabot
         sig { params(pyproject: Dependabot::DependencyFile).returns(T::Array[String]) }
         def constraints_for_pyproject(pyproject)
           pyproject_document_for(pyproject).pip_constraint_paths.map do |path|
-            resolve_constraint_path(path: path, declaring_file: pyproject)
+            resolve_dependency_file_path(path: path, declaring_file: pyproject)
           end
         end
 
@@ -603,7 +637,41 @@ module Dependabot
             path = constraint_path_from_line(line)
             next unless path
 
-            resolve_constraint_path(path: path.strip, declaring_file: file)
+            resolve_dependency_file_path(path: path.strip, declaring_file: file)
+          end
+        end
+
+        sig { params(file: Dependabot::DependencyFile).returns(T::Array[Dependabot::DependencyFile]) }
+        def included_requirement_files(file)
+          included_paths = requirement_includes_from_file(file)
+          return [file] if included_paths.empty?
+
+          files_by_path = dependency_files.to_h { |candidate| [normalize_path(candidate.name), candidate] }
+          visited = T.let([normalize_path(file.name)], T::Array[String])
+          queue = included_paths
+
+          until queue.empty?
+            path = T.must(queue.shift)
+            next if visited.include?(path)
+
+            visited << path
+            included_file = files_by_path[path]
+            queue.concat(requirement_includes_from_file(included_file)) if included_file
+          end
+
+          visited.filter_map { |path| files_by_path[path] }
+        end
+
+        sig { params(file: Dependabot::DependencyFile).returns(T::Array[String]) }
+        def requirement_includes_from_file(file)
+          content = file.content
+          return [] unless content
+
+          content.each_line.filter_map do |line|
+            path = requirement_path_from_line(line)
+            next unless path
+
+            resolve_dependency_file_path(path: path.strip, declaring_file: file)
           end
         end
 
@@ -617,8 +685,18 @@ module Dependabot
           T.must(match[:double] || match[:single] || match[:plain])
         end
 
+        sig { params(line: String).returns(T.nilable(String)) }
+        def requirement_path_from_line(line)
+          match = line.match(
+            /^\s*(?:-r(?:\s+|=)?|--requirement(?:\s+|=))(?:"(?<double>[^"]+)"|'(?<single>[^']+)'|(?<plain>[^\s'\"]+))/
+          )
+          return nil unless match
+
+          T.must(match[:double] || match[:single] || match[:plain])
+        end
+
         sig { params(path: String, declaring_file: Dependabot::DependencyFile).returns(String) }
-        def resolve_constraint_path(path:, declaring_file:)
+        def resolve_dependency_file_path(path:, declaring_file:)
           return path if url_path?(path)
           return normalize_path(path) if Pathname.new(path).absolute?
 

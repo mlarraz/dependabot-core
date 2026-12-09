@@ -136,6 +136,9 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
       {
         "requests==2.31.0 --hash=sha256:abc" => "2.31.0",
         "requests==2.31.0 --hash sha256:abc" => "2.31.0",
+        "requests==2.31.0 --no-binary requests" => "2.31.0",
+        "requests==2.31.0 --only-binary=:all:" => "2.31.0",
+        "requests==2.31.0; python_version >= '3.10' --no-binary requests" => "2.31.0",
         "requests==2.31.0 \\\n  --hash=sha256:abc \\\n  --hash=sha256:def" => "2.31.0",
         "requests \\\n  ==2.31.0" => "2.31.0",
         "requests==2.\\\n31.0" => "2.31.0",
@@ -163,6 +166,28 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
 
     it "blocks candidates that conflict with an exact pin in the same constraints file" do
       expect(latest_resolvable_version).to be_nil
+    end
+
+    context "when the constraints file declares an extra index" do
+      let(:constraints_content) do
+        <<~TXT
+          django==1.2.4
+          --extra-index-url https://private.example/simple/
+          requests==2.31.0
+        TXT
+      end
+
+      before do
+        stub_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/").to_return(status: 404)
+        stub_request(:get, "https://private.example/pypi/requests/2.31.0/json/")
+          .to_return(status: 200, body: { info: { requires_dist: ["django<2"] } }.to_json)
+        stub_request(:get, "https://private.example/simple/django/").to_return(status: 404)
+      end
+
+      it "uses the extra index when checking peer-pin metadata" do
+        expect(latest_resolvable_version).to be_nil
+        expect(a_request(:get, "https://private.example/pypi/requests/2.31.0/json/")).to have_been_made
+      end
     end
 
     it "checks each supported pin format before accepting an incompatible update", :aggregate_failures do
@@ -337,6 +362,24 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
 
         it "does not apply constraints from unrelated requirements roots" do
           expect(latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
+        end
+      end
+
+      context "when an included requirements file declares nested constraints" do
+        let(:dependency_files) do
+          [
+            Dependabot::DependencyFile.new(name: "requirements.txt", content: "-r dev/base.txt\n"),
+            Dependabot::DependencyFile.new(name: "dev/base.txt", content: "-c pins.txt\n"),
+            Dependabot::DependencyFile.new(name: "dev/pins.txt", content: "requests==2.31.0\ndjango==1.2.4\n"),
+            python_version_file
+          ]
+        end
+        let(:dependency_requirements) do
+          [{ file: "dev/pins.txt", requirement: "==1.2.4", groups: [], source: nil }]
+        end
+
+        it "checks peer pins from constraints declared in the included file" do
+          expect(latest_resolvable_version).to be_nil
         end
       end
 
