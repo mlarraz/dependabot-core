@@ -285,6 +285,45 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
       end
     end
 
+    context "when nested constraints belong to one of multiple pyprojects" do
+      let(:requires_dist) { ["django>=1.2"] }
+      let(:dependency_files) do
+        [
+          Dependabot::DependencyFile.new(
+            name: "app/pyproject.toml",
+            content: <<~TOML
+              [project]
+              dependencies = ["requests==2.31.0"]
+              [tool.pip]
+              constraints = ["constraints.txt"]
+            TOML
+          ),
+          Dependabot::DependencyFile.new(name: "app/constraints.txt", content: "-c pins.txt\n"),
+          Dependabot::DependencyFile.new(name: "app/pins.txt", content: "django==1.2.4\nrequests==2.31.0\n"),
+          Dependabot::DependencyFile.new(
+            name: "other/pyproject.toml",
+            content: <<~TOML
+              [project]
+              dependencies = ["requests==2.31.1"]
+              [tool.pip]
+              constraints = ["constraints.txt"]
+            TOML
+          ),
+          Dependabot::DependencyFile.new(name: "other/constraints.txt", content: "-c pins.txt\n"),
+          Dependabot::DependencyFile.new(name: "other/pins.txt", content: "django==1.2.4\nrequests==2.31.1\n"),
+          python_version_file
+        ]
+      end
+      let(:dependency_requirements) do
+        [{ file: "app/pins.txt", requirement: "==1.2.4", groups: [], source: nil }]
+      end
+
+      it "matches nested pins to their owning pyproject for normal and security updates" do
+        expect(latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
+        expect(resolver.lowest_resolvable_security_fix_version).not_to be_nil
+      end
+    end
+
     it "does not share cached metadata across credential scopes" do
       stub_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/")
         .to_return(

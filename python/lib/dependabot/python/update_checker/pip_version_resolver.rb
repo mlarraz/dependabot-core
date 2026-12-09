@@ -340,7 +340,7 @@ module Dependabot
 
         sig { params(pyproject: Dependabot::DependencyFile, requirement_files: T::Array[String]).returns(T::Boolean) }
         def pyproject_matches_requirement_files?(pyproject:, requirement_files:)
-          declared_constraints = constraints_for_pyproject(pyproject)
+          declared_constraints = with_nested_constraints(constraints_for_pyproject(pyproject))
           declared_constraints.any? do |declared_constraint|
             declared_constraint_matches_requirement_files?(
               declared_constraint: declared_constraint,
