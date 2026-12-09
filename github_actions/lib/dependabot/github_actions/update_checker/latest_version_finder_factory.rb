@@ -53,10 +53,11 @@ module Dependabot
         sig do
           params(
             dependency: Dependabot::Dependency,
-            minimum_version: T.nilable(Dependabot::Version)
+            minimum_version: T.nilable(Dependabot::Version),
+            ref_classifier: T.nilable(RefClassifier)
           ).returns(LatestVersionFinder)
         end
-        def build(dependency, minimum_version: nil)
+        def build(dependency, minimum_version: nil, ref_classifier: nil)
           LatestVersionFinder.new(
             dependency: dependency,
             credentials: @credentials,
@@ -66,7 +67,8 @@ module Dependabot
             raise_on_ignored: @raise_on_ignored,
             cooldown_options: @cooldown_options,
             git_metadata_fetcher: @git_metadata_fetcher,
-            minimum_version: minimum_version
+            minimum_version: minimum_version,
+            ref_classifier: ref_classifier
           )
         end
 
@@ -74,13 +76,14 @@ module Dependabot
           params(
             source: T::Hash[Symbol, String],
             ref: String,
-            minimum_version: T.nilable(Dependabot::Version)
+            minimum_version: T.nilable(Dependabot::Version),
+            ref_classifier: T.nilable(RefClassifier)
           ).returns(LatestVersionFinder)
         end
-        def for_source(source, ref, minimum_version: nil)
+        def for_source(source, ref, minimum_version: nil, ref_classifier: nil)
           dependency = per_source_dependency(source, ref)
           @source_finders[[source, ref, minimum_version]] ||=
-            build(dependency, minimum_version: minimum_version)
+            build(dependency, minimum_version: minimum_version, ref_classifier: ref_classifier)
         end
 
         private

@@ -22,6 +22,7 @@ module Dependabot
 
       GitSource = T.type_alias { T::Hash[Symbol, String] }
 
+      require_relative "update_checker/ref_classifier"
       require_relative "update_checker/latest_version_finder"
       require_relative "update_checker/latest_version_finder_factory"
       require_relative "update_checker/security_update_ref"
@@ -39,7 +40,8 @@ module Dependabot
                              date_tag_ref_resolver.latest_date_tag_for_unpinned_sha(
                                git_commit_checker,
                                finder,
-                               finder.latest_version_tag
+                               finder.latest_version_tag,
+                               classification: finder.ref_classifier
                              )
                            end
             selected_tag&.version || latest
@@ -119,12 +121,14 @@ module Dependabot
       end
       def ref_update_relevant?(current, updated)
         source_checker = git_helper.git_commit_checker_for(git_source_for(current.source_hash))
+        current_ref = current.source_string("ref")
         version_comparator.ref_update_relevance(
-          current.source_string("ref"),
+          current_ref,
           updated.source_string("ref"),
           source_checker,
           T.must(latest_version_finder),
-          pin_to_sha?
+          T.cast(options.fetch(:github_actions_pin_to_sha, false), T::Boolean),
+          classification: RefClassifier.new(ref: current_ref, source_checker: source_checker)
         )
       end
 
@@ -178,9 +182,23 @@ module Dependabot
       end
       def latest_version_finder_for(source, ref: nil, minimum_version: nil)
         ref ||= source&.fetch(:ref, nil)
-        return T.must(latest_version_finder) unless source && ref && version_class.correct?(ref)
+        return T.must(latest_version_finder) unless source && ref
 
-        latest_version_finder_factory.for_source(source, ref, minimum_version: minimum_version)
+        source_checker = git_helper.git_commit_checker_for(source)
+        classification = RefClassifier.new(ref: ref, source_checker: source_checker) if ref == source.fetch(:ref, nil)
+        ref_is_version = if classification && ref == classification.ref
+                           classification.version_or_date_tag?
+                         else
+                           RefClassifier.tag_version?(ref)
+                         end
+        return T.must(latest_version_finder) unless ref_is_version
+
+        latest_version_finder_factory.for_source(
+          source,
+          ref,
+          minimum_version: minimum_version,
+          ref_classifier: classification
+        )
       end
 
       sig { returns(LatestVersionFinderFactory) }
@@ -276,26 +294,33 @@ module Dependabot
         current_ref = git_source&.fetch(:ref, nil)
         finder = onboarded ? latest_version_finder_for(git_source) : T.must(latest_version_finder)
         source_git_commit_checker = git_helper.git_commit_checker_for(git_source)
+        ref_classification = RefClassifier.new(ref: current_ref, source_checker: source_git_commit_checker)
 
         if vulnerable?
           handled, security_ref = security_update_ref(
             finder: finder,
             source: git_source,
             current_ref: current_ref,
-            source_checker: source_git_commit_checker
+            source_checker: source_git_commit_checker,
+            ref_classifier: ref_classification
           )
           return security_ref if handled
         end
 
         # Return the git tag if updating a pinned version
-        if source_git_commit_checker.pinned_ref_looks_like_version? &&
+        if ref_classification.version_or_date_tag? &&
            (new_tag = finder.latest_version_tag_respecting_cooldown)
-          return ref_for_release(new_tag, current_ref: current_ref, source_checker: source_git_commit_checker)
+          return ref_for_release(
+            new_tag,
+            current_ref: current_ref,
+            source_checker: source_git_commit_checker,
+            ref_classifier: ref_classification
+          )
         end
 
         # Return the pinned git commit if one is available
-        if source_git_commit_checker.pinned_ref_looks_like_commit_sha? &&
-           (new_commit_sha = latest_commit_sha(source_git_commit_checker, finder))
+        if ref_classification.sha? &&
+           (new_commit_sha = latest_commit_sha(source_git_commit_checker, finder, ref_classification))
           return new_commit_sha
         end
 
@@ -303,21 +328,22 @@ module Dependabot
         nil
       end
 
-      sig { returns(T::Boolean) }
-      def pin_to_sha?
-        T.cast(options.fetch(:github_actions_pin_to_sha, false), T::Boolean)
-      end
-
       sig do
         params(
           release: Dependabot::GitTagDetails,
           current_ref: T.nilable(String),
-          source_checker: Dependabot::GitCommitChecker
+          source_checker: Dependabot::GitCommitChecker,
+          ref_classifier: RefClassifier
         ).returns(T.nilable(String))
       end
-      def ref_for_release(release, current_ref:, source_checker:)
-        return if version_comparator.downgrade?(release, current_ref, source_checker)
-        return release.tag unless pin_to_sha?
+      def ref_for_release(release, current_ref:, source_checker:, ref_classifier:)
+        return if version_comparator.downgrade?(
+          release,
+          current_ref,
+          source_checker,
+          classification: ref_classifier
+        )
+        return release.tag unless T.cast(options.fetch(:github_actions_pin_to_sha, false), T::Boolean)
         return release.tag if current_ref && Dependabot::GithubActions::Version.path_based?(current_ref)
 
         T.must(release.commit_sha)
@@ -360,39 +386,20 @@ module Dependabot
         updated
       end
 
-      sig { params(source_checker: Dependabot::GitCommitChecker, finder: LatestVersionFinder).returns(T.nilable(String)) }
-      def latest_commit_sha(source_checker, finder)
-        latest_tag = finder.latest_version_tag
-        return unless latest_tag
-
-        latest = latest_release_for_unpinned_sha(source_checker, finder)
-        if latest
-          selected_tag = date_tag_ref_resolver.latest_date_tag_for_unpinned_sha(source_checker, finder, latest_tag)
-          return date_tag_ref_resolver.latest_date_tag_commit(source_checker, selected_tag) if selected_tag
-
-          return if version_comparator.downgrade_commit?(latest, latest_tag.tag, source_checker)
-
-          return latest
-        end
-
-        new_tag = finder.latest_version_tag_respecting_cooldown
-        return if finder.version_without_release_tag?(new_tag)
-        return if new_tag && version_comparator.downgrade?(new_tag, nil, source_checker)
-
-        return new_tag&.commit_sha if date_tag_ref_resolver.tag_resolvable_sha?(source_checker, new_tag)
-
-        latest_commit_for_pinned_ref
-      end
-
       sig do
-        params(source_checker: Dependabot::GitCommitChecker, finder: LatestVersionFinder)
-          .returns(T.nilable(String))
+        params(
+          source_checker: Dependabot::GitCommitChecker,
+          finder: LatestVersionFinder,
+          classification: RefClassifier
+        ).returns(T.nilable(String))
       end
-      def latest_release_for_unpinned_sha(source_checker, finder)
-        return if source_checker.local_tag_for_pinned_sha
-
-        latest = finder.latest_release_version
-        latest if latest.is_a?(String)
+      def latest_commit_sha(source_checker, finder, classification)
+        date_tag_ref_resolver.latest_commit_sha(
+          source_checker,
+          finder,
+          classification: classification,
+          fallback: -> { latest_commit_for_pinned_ref }
+        )
       end
 
       sig { returns(VersionComparator) }

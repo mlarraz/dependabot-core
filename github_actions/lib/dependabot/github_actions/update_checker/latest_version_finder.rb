@@ -35,7 +35,8 @@ module Dependabot
             options: T::Hash[Symbol, T.untyped],
             cooldown_options: T.nilable(Dependabot::Package::ReleaseCooldownOptions),
             git_metadata_fetcher: T.nilable(Dependabot::GitMetadataFetcher),
-            minimum_version: T.nilable(Dependabot::Version)
+            minimum_version: T.nilable(Dependabot::Version),
+            ref_classifier: T.nilable(RefClassifier)
           ).void
         end
         def initialize(
@@ -48,7 +49,8 @@ module Dependabot
           options: {},
           cooldown_options: nil,
           git_metadata_fetcher: nil,
-          minimum_version: nil
+          minimum_version: nil,
+          ref_classifier: nil
         )
           @dependency          = dependency
           @dependency_files    = dependency_files
@@ -62,6 +64,14 @@ module Dependabot
           @minimum_version = minimum_version
 
           @git_helper = T.let(git_helper, Dependabot::GithubActions::Helpers::Githelper)
+          source_checker = @git_helper.git_commit_checker
+          @ref_classifier = T.let(
+            ref_classifier || RefClassifier.new(
+              ref: source_checker.dependency_source_details&.ref,
+              source_checker: source_checker
+            ),
+            RefClassifier
+          )
           super(
             dependency: dependency,
             dependency_files: dependency_files,
@@ -121,6 +131,9 @@ module Dependabot
           available_latest_version_tag
         end
 
+        sig { returns(RefClassifier) }
+        attr_reader :ref_classifier
+
         sig { returns(T.nilable(Dependabot::GitTagDetails)) }
         def latest_version_tag_respecting_cooldown
           return @latest_version_tag_respecting_cooldown if defined?(@latest_version_tag_respecting_cooldown)
@@ -149,9 +162,9 @@ module Dependabot
 
           @latest_date_tag_respecting_cooldown = T.let(
             begin
-              if latest_release_version.is_a?(String)
+              if ref_classifier.sha? && latest_release_version.is_a?(String)
                 latest_tag = available_latest_version_tag
-                latest_tag if latest_tag && date_tag?(latest_tag.tag)
+                latest_tag if latest_tag && RefClassifier.date_tag_version(latest_tag.tag)
               end
             end,
             T.nilable(Dependabot::GitTagDetails)
@@ -186,7 +199,8 @@ module Dependabot
                           raise_on_ignored: raise_on_ignored,
                           security_advisories: security_advisories,
                           git_metadata_fetcher: @git_metadata_fetcher,
-                          minimum_version: @minimum_version
+                          minimum_version: @minimum_version,
+                          ref_classifier: ref_classifier
                         ),
             T.nilable(Dependabot::GithubActions::Package::PackageDetailsFetcher)
           )
@@ -214,12 +228,6 @@ module Dependabot
             T.must(package_details_fetcher).latest_version_tag,
             T.nilable(Dependabot::GitTagDetails)
           )
-        end
-
-        sig { params(tag: String).returns(T::Boolean) }
-        def date_tag?(tag)
-          version = tag.match(Dependabot::GitCommitChecker::VERSION_REGEX)&.[](:version)
-          !!(version && version.match?(VersionComparator::DATE_TAG_VERSION_REGEX))
         end
 
         sig { override.returns(T::Boolean) }
@@ -290,8 +298,8 @@ module Dependabot
           pinned = pinned_version
           return tags unless pinned
 
-          pinned_precision = precision(pinned.to_s)
-          tags.select { |tag_info| precision(tag_info.version.to_s) == pinned_precision }
+          pinned_precision = pinned.to_s.split(".").length
+          tags.select { |tag_info| tag_info.version.to_s.split(".").length == pinned_precision }
         end
 
         # Resolves a version back to its tag. Versions compare equal across precisions
@@ -313,11 +321,6 @@ module Dependabot
           return nil unless version && Dependabot::GithubActions::Version.correct?(version)
 
           Dependabot::GithubActions::Version.new(version)
-        end
-
-        sig { params(version: String).returns(Integer) }
-        def precision(version)
-          version.split(".").length
         end
 
         sig do
@@ -439,14 +442,9 @@ module Dependabot
 
         sig { returns(T.nilable(T.any(Dependabot::Version, String))) }
         def current_version
-          return dependency.source_string("ref", allowed_types: ["git"]) if release_type_sha?
+          return dependency.source_string("ref", allowed_types: ["git"]) if available_release.is_a?(String)
 
           T.let(dependency.numeric_version, T.nilable(Dependabot::Version))
-        end
-
-        sig { returns(T::Boolean) }
-        def release_type_sha?
-          available_release.is_a?(String)
         end
 
         sig { returns(Dependabot::GithubActions::Helpers::Githelper) }

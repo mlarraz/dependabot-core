@@ -4299,6 +4299,8 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
           let(:git_metadata_fetcher) do
             instance_double(
               Dependabot::GitMetadataFetcher,
+              upload_pack: "",
+              head_commit_for_ref: nil,
               refs_for_upload_pack: refs,
               tags_for_upload_pack: tags
             )

@@ -35,7 +35,8 @@ module Dependabot
             raise_on_ignored: T::Boolean,
             security_advisories: T::Array[Dependabot::SecurityAdvisory],
             git_metadata_fetcher: T.nilable(Dependabot::GitMetadataFetcher),
-            minimum_version: T.nilable(Dependabot::Version)
+            minimum_version: T.nilable(Dependabot::Version),
+            ref_classifier: T.nilable(Dependabot::GithubActions::UpdateChecker::RefClassifier)
           ).void
         end
         def initialize(
@@ -45,7 +46,8 @@ module Dependabot
           raise_on_ignored: false,
           security_advisories: [],
           git_metadata_fetcher: nil,
-          minimum_version: nil
+          minimum_version: nil,
+          ref_classifier: nil
         )
           @dependency = dependency
           @credentials = credentials
@@ -56,6 +58,14 @@ module Dependabot
           @minimum_version = minimum_version
 
           @git_helper = T.let(git_helper, Dependabot::GithubActions::Helpers::Githelper)
+          source_checker = @git_helper.git_commit_checker
+          @ref_classifier = T.let(
+            ref_classifier || Dependabot::GithubActions::UpdateChecker::RefClassifier.new(
+              ref: source_checker.dependency_source_details&.ref,
+              source_checker: source_checker
+            ),
+            Dependabot::GithubActions::UpdateChecker::RefClassifier
+          )
         end
 
         sig { returns(Dependabot::Dependency) }
@@ -82,7 +92,7 @@ module Dependabot
 
           # If the dependency is pinned to a tag that looks like a version then
           # we want to update that tag.
-          if git_commit_checker.pinned_ref_looks_like_version? && latest_version_tag
+          if ref_classifier.version_or_date_tag? && latest_version_tag
             latest_version = T.must(latest_version_tag).version
             return unless latest_version.is_a?(Dependabot::Version)
             return current_version if shortened_semver_eq?(dependency.version, latest_version.to_s)
@@ -90,7 +100,7 @@ module Dependabot
             return latest_version
           end
 
-          if git_commit_checker.pinned_ref_looks_like_commit_sha? && latest_version_tag
+          if ref_classifier.sha? && latest_version_tag
             latest_version = T.must(latest_version_tag).version
             return unless latest_version.is_a?(Dependabot::Version)
             return latest_commit_for_pinned_ref unless git_commit_checker.local_tag_for_pinned_sha
@@ -196,6 +206,9 @@ module Dependabot
             T.nilable(Dependabot::GitCommitChecker)
           )
         end
+
+        sig { returns(Dependabot::GithubActions::UpdateChecker::RefClassifier) }
+        attr_reader :ref_classifier
 
         sig { returns(T.nilable(String)) }
         def current_commit
