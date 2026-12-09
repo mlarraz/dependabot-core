@@ -196,7 +196,32 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
       expect(a_request(:get, %r{https://pypi.org/pypi/requests/})).not_to have_been_made
     end
 
-    it "shares raw metadata between resolvers but applies each target's requirements" do
+    it "blocks the update when a pinned package's metadata is malformed, parsing it once across resolvers" do
+      stub_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/").to_return(status: 200, body: "<html>")
+      allow(described_class).to receive(:metadata_from).and_call_original
+      other_resolver = described_class.new(
+        dependency: dependency,
+        dependency_files: dependency_files,
+        credentials: credentials,
+        ignored_versions: ignored_versions,
+        security_advisories: security_advisories
+      )
+
+      expect(latest_resolvable_version).to be_nil
+      expect(other_resolver.latest_resolvable_version).to be_nil
+      expect(described_class).to have_received(:metadata_from).once
+    end
+
+    it "does not let a comment line join a continued pin to the next pin" do
+      constraints_file.content = "django==1.2.4\nidna==2.0 \\\n# a comment\nrequests==2.31.0\n"
+      stub_request(:get, "https://pypi.org/pypi/idna/2.0/json/")
+        .to_return(status: 200, body: { info: { requires_dist: [] } }.to_json)
+
+      expect(latest_resolvable_version).to be_nil
+    end
+
+    it "shares parsed metadata between resolvers but applies each target's requirements" do
+      allow(described_class).to receive(:metadata_from).and_call_original
       constraints_file.content = "requests==2.31.0\n"
       version_finder = instance_double(
         Dependabot::Python::UpdateChecker::LatestVersionFinder,
@@ -222,6 +247,42 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
       expect(latest_resolvable_version).to be_nil
       expect(other_resolver.latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
       expect(a_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/")).to have_been_made.once
+      expect(described_class).to have_received(:metadata_from).once
+    end
+
+    context "when pins are declared in a constraints file referenced by another constraints file" do
+      let(:dependency_files) { [requirements_file, constraints_file, pins_file, python_version_file] }
+      let(:requirements_file) do
+        Dependabot::DependencyFile.new(name: "requirements.txt", content: "-c constraints.txt\nidna\n")
+      end
+      let(:constraints_file) do
+        Dependabot::DependencyFile.new(name: "constraints.txt", content: "-c pins.txt\n")
+      end
+      let(:pins_file) do
+        Dependabot::DependencyFile.new(name: "pins.txt", content: "django==1.2.4\nrequests==2.31.0\n")
+      end
+      let(:dependency_requirements) do
+        [{ file: "pins.txt", requirement: "==1.2.4", groups: [], source: nil }]
+      end
+
+      it { is_expected.to be_nil }
+
+      context "when the constraints files reference each other" do
+        let(:pins_file) do
+          Dependabot::DependencyFile.new(
+            name: "pins.txt",
+            content: "-c constraints.txt\ndjango==1.2.4\nrequests==2.31.0\n"
+          )
+        end
+
+        it { is_expected.to be_nil }
+      end
+
+      context "when the nested pin allows the candidate" do
+        let(:requires_dist) { ["django>=1.2"] }
+
+        it { is_expected.to eq(Gem::Version.new("3.2.4")) }
+      end
     end
 
     it "does not share cached metadata across credential scopes" do

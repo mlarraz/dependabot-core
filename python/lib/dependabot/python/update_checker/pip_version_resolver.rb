@@ -30,11 +30,36 @@ module Dependabot
       class PipVersionResolver
         extend T::Sig
 
-        MetadataCache = T.type_alias { T::Hash[String, [Integer, String]] }
+        # Only the fields the compatibility check uses are cached, so large
+        # PyPI documents are parsed once per job rather than once per resolver.
+        class Metadata < T::Struct
+          const :status, Integer
+          const :requires_dist, T.nilable(T::Array[String])
+          const :malformed, T::Boolean, default: false
+        end
+
+        MetadataCache = T.type_alias { T::Hash[String, Metadata] }
         @metadata_caches = T.let({}, T::Hash[Integer, [WeakRef, MetadataCache]])
         @metadata_cache_mutex = T.let(Mutex.new, Thread::Mutex)
 
-        sig { params(credentials: T::Array[Dependabot::Credential], url: String).returns(Excon::Response) }
+        sig { params(response: Excon::Response).returns(Metadata) }
+        def self.metadata_from(response)
+          return Metadata.new(status: response.status) unless response.status == 200
+
+          parsed = T.cast(JSON.parse(response.body), T.nilable(Object))
+          return Metadata.new(status: 200, malformed: true) unless parsed.is_a?(Hash)
+
+          info = T.let(parsed["info"], T.nilable(Object))
+          info_hash = info.is_a?(Hash) ? info : {}
+          entries = T.let(info_hash["requires_dist"], T.nilable(Object))
+          return Metadata.new(status: 200) unless entries.is_a?(Array)
+
+          Metadata.new(status: 200, requires_dist: entries.grep(String))
+        rescue JSON::ParserError
+          Metadata.new(status: 200, malformed: true)
+        end
+
+        sig { params(credentials: T::Array[Dependabot::Credential], url: String).returns(Metadata) }
         def self.fetch_metadata(credentials:, url:)
           credential_scope = credentials.map do |credential|
             [credential.to_h, credential.scope, credential.replaces_base?]
@@ -51,11 +76,11 @@ module Dependabot
 
             cache = scope[1]
             cached = cache[key]
-            return Excon::Response.new(status: cached[0], body: cached[1]) if cached
+            return cached if cached
 
-            response = Dependabot::RegistryClient.get(url: url)
-            cache[key] = [response.status, response.body] if [200, 404].include?(response.status)
-            response
+            metadata = metadata_from(Dependabot::RegistryClient.get(url: url))
+            cache[key] = metadata if [200, 404].include?(metadata.status)
+            metadata
           end
         end
 
@@ -233,7 +258,8 @@ module Dependabot
 
         sig { params(file: Dependabot::DependencyFile).returns(T::Array[[String, String]]) }
         def pinned_dependencies_for_constraints_file(file)
-          content = (file.content || "").lines.reject { |line| line.lstrip.start_with?("#") }.join
+          # A comment line ends any pending continuation, so keep it as a blank line.
+          content = (file.content || "").lines.map { |line| line.lstrip.start_with?("#") ? "\n" : line }.join
           content.gsub(/\\\r?\n/, "").each_line.filter_map { |line| pinned_dependency_from(line) }
         end
 
@@ -349,36 +375,36 @@ module Dependabot
             return [requirements, available]
           end
 
-          response, metadata_available = dependency_metadata_response(name: name, version: version)
-          unless response
+          metadata, metadata_available = dependency_metadata_response(name: name, version: version)
+          unless metadata
             @transitive_requirements_cache[cache_key] = []
             @transitive_requirement_available_cache[cache_key] = metadata_available
             return [[], metadata_available]
           end
 
-          requirements, metadata_available = requirements_for_target_dependency(response)
+          requirements, metadata_available = requirements_for_target_dependency(metadata)
 
           @transitive_requirements_cache[cache_key] = requirements
           @transitive_requirement_available_cache[cache_key] = metadata_available
           [requirements, metadata_available]
         end
 
-        sig { params(name: String, version: String).returns([T.nilable(Excon::Response), T::Boolean]) }
+        sig { params(name: String, version: String).returns([T.nilable(Metadata), T::Boolean]) }
         def dependency_metadata_response(name:, version:)
           had_transport_error = T.let(false, T::Boolean)
           saw_not_found = T.let(false, T::Boolean)
 
           registry_json_urls.each do |registry_url|
             url = "#{registry_url}#{name}/#{URI.encode_www_form_component(version)}/json/"
-            response = self.class.fetch_metadata(credentials: credentials, url: url)
-            return [response, true] if response.status == 200
+            metadata = self.class.fetch_metadata(credentials: credentials, url: url)
+            return [metadata, true] if metadata.status == 200
 
-            if response.status == 404
+            if metadata.status == 404
               saw_not_found = true
             else
               had_transport_error = true
               Dependabot.logger.warn(
-                "Unexpected python dependency metadata response #{response.status} for #{name}@#{version}"
+                "Unexpected python dependency metadata response #{metadata.status} for #{name}@#{version}"
               )
             end
           rescue Excon::Error::Timeout, Excon::Error::Socket, URI::InvalidURIError
@@ -408,9 +434,14 @@ module Dependabot
           @registry_json_urls
         end
 
-        sig { params(response: Excon::Response).returns([T::Array[String], T::Boolean]) }
-        def requirements_for_target_dependency(response)
-          requires_dist = requires_dist_from_response(response)
+        sig { params(metadata: Metadata).returns([T::Array[String], T::Boolean]) }
+        def requirements_for_target_dependency(metadata)
+          if metadata.malformed
+            Dependabot.logger.warn("Failed to parse python dependency metadata JSON response")
+            return [[], false]
+          end
+
+          requires_dist = metadata.requires_dist
           return [[], true] unless requires_dist
 
           parsed_requirements = requires_dist.filter_map do |requirement_string|
@@ -418,9 +449,6 @@ module Dependabot
           end.uniq
 
           [parsed_requirements, true]
-        rescue JSON::ParserError
-          Dependabot.logger.warn("Failed to parse python dependency metadata JSON response")
-          [[], false]
         end
 
         sig { returns(T::Array[String]) }
@@ -432,10 +460,27 @@ module Dependabot
             requirement_constraints_from_file(file)
           end
 
-          @constraints_files = (pyproject_constraints + requirement_constraints).map do |path|
-            normalize_path(path)
-          end.uniq
+          declared_constraints = (pyproject_constraints + requirement_constraints).map { |path| normalize_path(path) }
+          @constraints_files = with_nested_constraints(declared_constraints)
           @constraints_files
+        end
+
+        sig { params(paths: T::Array[String]).returns(T::Array[String]) }
+        def with_nested_constraints(paths)
+          files_by_path = dependency_files.to_h { |file| [normalize_path(file.name), file] }
+          visited = T.let([], T::Array[String])
+          queue = paths.dup
+
+          until queue.empty?
+            path = T.must(queue.shift)
+            next if visited.include?(path)
+
+            visited << path
+            file = files_by_path[path]
+            queue.concat(requirement_constraints_from_file(file).map { |nested| normalize_path(nested) }) if file
+          end
+
+          visited
         end
 
         sig { returns(T::Array[Dependabot::DependencyFile]) }
@@ -556,21 +601,6 @@ module Dependabot
         sig { params(path: String).returns(T::Boolean) }
         def url_path?(path)
           path.match?(%r{\A[a-z][a-z0-9+.-]*://}i)
-        end
-
-        sig { params(response: Excon::Response).returns(T.nilable(T::Array[String])) }
-        def requires_dist_from_response(response)
-          body = T.cast(JSON.parse(response.body), T::Hash[String, Object])
-          info_obj = body["info"]
-          return nil unless info_obj.is_a?(Hash)
-
-          requires_dist_obj = T.cast(info_obj["requires_dist"], T.nilable(Object))
-          return nil unless requires_dist_obj.is_a?(Array)
-
-          requires_dist_obj.filter_map do |entry|
-            entry_obj = T.cast(entry, T.nilable(Object))
-            entry_obj if entry_obj.is_a?(String)
-          end
         end
 
         sig { params(requirement_string: String).returns(T.nilable(String)) }
