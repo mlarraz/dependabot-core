@@ -19,7 +19,13 @@ module Dependabot
         VERSION_TAG = "version_tag"
         BRANCH = "branch"
 
-        MAJOR_VERSION_TAG_REGEX = %r{\A(?:.*/)?[vV]?(?<version>[0-9]+(?:\.[0-9]+)*(?:-[a-z0-9-]+(?:\.[a-z0-9-]+)*)?)\z}i
+        VERSION_TAG_REGEX = %r{
+          \A
+          (?<prefix>(?:[A-Za-z0-9._-]+/)*(?:[A-Za-z][A-Za-z._-]*-)?[vV]?)
+          (?<version>[0-9]+(?:\.[0-9]+)*(?:-[a-z0-9-]+(?:\.[a-z0-9-]+)*)?)
+          \z
+        }ix
+        DASHED_DATE_REGEX = /\A[12][0-9]{3}-[0-9]{2}-[0-9]{2}\z/
         DATE_TAG_VERSION_REGEX = /\A[12][0-9]{3}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])\z/
 
         sig do
@@ -98,7 +104,9 @@ module Dependabot
 
         sig { params(tag: String).returns(T.nilable(MatchData)) }
         def self.version_match(tag)
-          tag.match(MAJOR_VERSION_TAG_REGEX) || tag.match(Dependabot::GitCommitChecker::VERSION_REGEX)
+          return if tag.match?(DASHED_DATE_REGEX)
+
+          tag.match(VERSION_TAG_REGEX)
         end
 
         sig { params(ref: String).returns(T::Boolean) }
@@ -111,6 +119,11 @@ module Dependabot
           date_tag_version(tag) || parsed_tag_version(tag) ? true : false
         end
 
+        sig { params(ref: String, classification: T.nilable(RefClassifier)).returns(T::Boolean) }
+        def self.version_ref?(ref, classification: nil)
+          classification ? classification.version_or_date_tag? : tag_version?(ref)
+        end
+
         private
 
         sig do
@@ -121,11 +134,18 @@ module Dependabot
           return BRANCH unless ref
           return FULL_SHA if ref.length == 40 && self.class.sha_syntax?(ref)
           return SHORT_SHA if self.class.sha_syntax?(ref) && source_checker.pinned_ref_looks_like_commit_sha?
-          return BRANCH unless source_checker.pinned_ref_looks_like_version?
+          return BRANCH unless version_tag_ref?(ref, source_checker)
           return DATE_TAG if self.class.date_tag_version(ref)
           return PREFIXED_VERSION_TAG unless self.class.version_prefix(ref).to_s.empty?
 
           VERSION_TAG
+        end
+
+        sig { params(ref: String, source_checker: Dependabot::GitCommitChecker).returns(T::Boolean) }
+        def version_tag_ref?(ref, source_checker)
+          return false unless self.class.version_match(ref)
+
+          source_checker.pinned_ref_looks_like_version? || source_checker.pinned?
         end
       end
     end

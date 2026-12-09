@@ -62,6 +62,7 @@ module Dependabot
           @cooldown_options = cooldown_options
           @git_metadata_fetcher = git_metadata_fetcher
           @minimum_version = minimum_version
+          @release_rejected_by_cooldown = T.let(false, T::Boolean)
 
           @git_helper = T.let(git_helper, Dependabot::GithubActions::Helpers::Githelper)
           source_checker = @git_helper.git_commit_checker
@@ -113,6 +114,7 @@ module Dependabot
           Dependabot.logger.info("Available release version/ref is #{release}")
 
           release = cooldown_filter(release)
+          @release_rejected_by_cooldown = !release
           if release.nil?
             Dependabot.logger.info("Returning current version/ref (no viable filtered release) #{current_version}")
             return current_version
@@ -162,7 +164,7 @@ module Dependabot
 
           @latest_date_tag_respecting_cooldown = T.let(
             begin
-              if ref_classifier.sha? && latest_release_version.is_a?(String)
+              if ref_classifier.sha? && latest_release_version.is_a?(String) && !@release_rejected_by_cooldown
                 latest_tag = available_latest_version_tag
                 latest_tag if latest_tag && RefClassifier.date_tag_version(latest_tag.tag)
               end

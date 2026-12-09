@@ -147,6 +147,40 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker::LatestVersionFinder do
       end
     end
 
+    describe "#latest_date_tag_respecting_cooldown" do
+      let(:reference) { "a" * 40 }
+      let(:current_ref) { reference }
+      let(:finder) do
+        described_class.new(
+          dependency: dependency,
+          dependency_files: [],
+          credentials: credentials,
+          security_advisories: [],
+          ignored_versions: [],
+          raise_on_ignored: false,
+          cooldown_options: Dependabot::Package::ReleaseCooldownOptions.new(default_days: 90)
+        )
+      end
+      let(:date_tag) do
+        Dependabot::GitTagDetails.new(
+          tag: "20250101",
+          version: Dependabot::GithubActions::Version.new("20250101"),
+          commit_sha: "b" * 40
+        )
+      end
+
+      it "does not reuse a date tag after the real latest release was rejected by cooldown" do
+        allow(finder).to receive_messages(
+          available_release: "b" * 40,
+          commit_metadata_details: Time.now.utc.iso8601,
+          available_latest_version_tag: date_tag
+        )
+
+        expect(finder.latest_release_version).to eq(reference)
+        expect(finder.latest_date_tag_respecting_cooldown).to be_nil
+      end
+    end
+
     context "when a git commit SHA pointing to the tip of a branch named like a version" do
       let(:upload_pack_fixture) { "run-vcpkg" }
 

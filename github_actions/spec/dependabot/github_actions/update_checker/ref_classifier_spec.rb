@@ -1,9 +1,10 @@
-# typed: false
+# typed: true
 # frozen_string_literal: true
 
 require "dependabot/github_actions/update_checker"
 
 RSpec.describe Dependabot::GithubActions::UpdateChecker::RefClassifier do
+  let(:ref) { "main" }
   let(:source_checker) do
     Dependabot::GitCommitChecker.new(
       dependency: Dependabot::Dependency.new(
@@ -39,7 +40,7 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker::RefClassifier do
     let(:sha_ref) { true }
 
     it "classifies the ref as a full SHA" do
-      expect(classifier.type).to eq(described_class::FULL_SHA)
+      expect(classifier.type).to eq(Dependabot::GithubActions::UpdateChecker::RefClassifier::FULL_SHA)
     end
   end
 
@@ -48,7 +49,7 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker::RefClassifier do
     let(:sha_ref) { true }
 
     it "classifies the ref as a short SHA" do
-      expect(classifier.type).to eq(described_class::SHORT_SHA)
+      expect(classifier.type).to eq(Dependabot::GithubActions::UpdateChecker::RefClassifier::SHORT_SHA)
     end
   end
 
@@ -58,7 +59,7 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker::RefClassifier do
     let(:version_ref) { true }
 
     it "classifies the ref as a SHA before considering its version shape" do
-      expect(classifier.type).to eq(described_class::SHORT_SHA)
+      expect(classifier.type).to eq(Dependabot::GithubActions::UpdateChecker::RefClassifier::SHORT_SHA)
       expect(source_checker).not_to have_received(:pinned_ref_looks_like_version?)
     end
   end
@@ -68,7 +69,7 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker::RefClassifier do
     let(:version_ref) { true }
 
     it "classifies the ref as a date tag" do
-      expect(classifier.type).to eq(described_class::DATE_TAG)
+      expect(classifier.type).to eq(Dependabot::GithubActions::UpdateChecker::RefClassifier::DATE_TAG)
     end
   end
 
@@ -77,7 +78,7 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker::RefClassifier do
     let(:version_ref) { true }
 
     it "classifies the ref as a prefixed version tag" do
-      expect(classifier.type).to eq(described_class::PREFIXED_VERSION_TAG)
+      expect(classifier.type).to eq(Dependabot::GithubActions::UpdateChecker::RefClassifier::PREFIXED_VERSION_TAG)
     end
   end
 
@@ -86,7 +87,7 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker::RefClassifier do
     let(:version_ref) { true }
 
     it "classifies the ref as a prefixed version tag" do
-      expect(classifier.type).to eq(described_class::PREFIXED_VERSION_TAG)
+      expect(classifier.type).to eq(Dependabot::GithubActions::UpdateChecker::RefClassifier::PREFIXED_VERSION_TAG)
     end
   end
 
@@ -95,7 +96,7 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker::RefClassifier do
     let(:version_ref) { true }
 
     it "classifies the ref as a plain version tag" do
-      expect(classifier.type).to eq(described_class::VERSION_TAG)
+      expect(classifier.type).to eq(Dependabot::GithubActions::UpdateChecker::RefClassifier::VERSION_TAG)
     end
   end
 
@@ -103,7 +104,27 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker::RefClassifier do
     let(:ref) { "main" }
 
     it "classifies the ref as a branch" do
-      expect(classifier.type).to eq(described_class::BRANCH)
+      expect(classifier.type).to eq(Dependabot::GithubActions::UpdateChecker::RefClassifier::BRANCH)
+    end
+  end
+
+  context "with a bare major tag" do
+    let(:ref) { "3" }
+
+    before { allow(source_checker).to receive(:pinned?).and_return(true) }
+
+    it "classifies it as a version tag even when GitCommitChecker does not" do
+      expect(classifier.type).to eq(Dependabot::GithubActions::UpdateChecker::RefClassifier::VERSION_TAG)
+    end
+  end
+
+  context "with a namespaced major tag" do
+    let(:ref) { "run/v3" }
+
+    before { allow(source_checker).to receive(:pinned?).and_return(true) }
+
+    it "classifies it as a prefixed version tag even when GitCommitChecker does not" do
+      expect(classifier.type).to eq(Dependabot::GithubActions::UpdateChecker::RefClassifier::PREFIXED_VERSION_TAG)
     end
   end
 end

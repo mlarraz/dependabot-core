@@ -27,6 +27,23 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
     )
   end
 
+  def git_refs(refs)
+    refs.map { |name, sha| Dependabot::GitRef.new(name: name, commit_sha: sha) }
+  end
+
+  def git_fetcher_double(tags: [], refs: [])
+    instance_double(
+      Dependabot::GitMetadataFetcher,
+      tags_for_upload_pack: git_refs(tags),
+      refs_for_upload_pack: git_refs(refs)
+    )
+  end
+
+  def source_checker_double(ref: nil, **stubs)
+    stubs[:dependency_source_details] ||= double(ref: ref) if ref
+    instance_double(Dependabot::GitCommitChecker, **stubs)
+  end
+
   sig { returns(T::Array[Dependabot::Credential]) }
   let(:credentials) { github_credentials.map { |credential| Dependabot::Credential.new(credential) } }
 
@@ -882,6 +899,9 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
     end
 
     before do
+      allow(comparator).to receive(:latest_commit_sha) do
+        latest_release_version if latest_release_version.is_a?(String)
+      end
       allow(checker).to receive_messages(
         git_commit_checker: source_checker,
         git_helper: git_helper,
@@ -2550,12 +2570,11 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
           let(:current_commit) { "#{reference}#{'a' * 32}" }
           let(:candidate_commit) { "b" * 40 }
           let(:branch_head) { "d" * 40 }
-          let(:dependency_version) { nil }
           let(:options) { { github_actions_pin_to_sha: true } }
           let(:dependency) do
             Dependabot::Dependency.new(
               name: dependency_name,
-              version: nil,
+              version: "20250101",
               package_manager: "github_actions",
               requirements: [{
                 requirement: nil,
@@ -2615,6 +2634,7 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
 
             expect(source_checker.pinned_ref_looks_like_version?).to be(true)
             expect(source_checker.pinned_ref_looks_like_commit_sha?).to be(true)
+            expect(checker.can_update?(requirements_to_unlock: :own)).to be(true)
             expect(updated_requirements.first.source_string("ref")).to eq(candidate_commit)
           end
         end
@@ -3912,6 +3932,7 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
             end
 
             it "does not replace the non-vulnerable ref with the older security fix" do
+              expect(updated_requirements[0].dig(:source, :ref)).to eq("v2.5.0")
               expect(updated_requirements[2].dig(:source, :ref)).to eq("3")
             end
           end
@@ -4211,17 +4232,10 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
   context "with a version comparator" do
     describe "#version_for_current_ref" do
       let(:commit) { "a" * 40 }
-      let(:tags) do
-        [
-          Dependabot::GitRef.new(name: "v3", commit_sha: commit),
-          Dependabot::GitRef.new(name: "v3.0", commit_sha: commit),
-          Dependabot::GitRef.new(name: "v3.0.0-rc.1", commit_sha: commit)
-        ]
-      end
-      let(:git_metadata_fetcher) { instance_double(Dependabot::GitMetadataFetcher, tags_for_upload_pack: tags) }
-      let(:source_checker) do
-        instance_double(Dependabot::GitCommitChecker, pinned_ref_looks_like_commit_sha?: true)
-      end
+      let(:tag_refs) { [["v3", commit], ["v3.0", commit], ["v3.0.0-rc.1", commit]] }
+      let(:tags) { git_refs(tag_refs) }
+      let(:git_metadata_fetcher) { git_fetcher_double(tags: tag_refs) }
+      let(:source_checker) { source_checker_double(pinned_ref_looks_like_commit_sha?: true) }
       let(:comparator) do
         Dependabot::GithubActions::UpdateChecker::VersionComparator.new(git_metadata_fetcher: git_metadata_fetcher)
       end
@@ -4232,7 +4246,7 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
       end
 
       context "when the matching major tag is namespaced" do
-        let(:tags) { [Dependabot::GitRef.new(name: "run/v3", commit_sha: commit)] }
+        let(:tag_refs) { [["run/v3", commit]] }
 
         it "resolves the major version within the matching tag path" do
           expect(comparator.version_for_current_ref(commit, "run/v2.0.0", source_checker))
@@ -4240,7 +4254,7 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
         end
 
         context "when it is a major prerelease" do
-          let(:tags) { [Dependabot::GitRef.new(name: "run/v3-rc", commit_sha: commit)] }
+          let(:tag_refs) { [["run/v3-rc", commit]] }
 
           it "resolves the prerelease within the matching tag path" do
             expect(comparator.version_for_current_ref(commit, "run/v2.0.0", source_checker))
@@ -4248,7 +4262,7 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
           end
 
           context "when the prerelease has a dotted identifier" do
-            let(:tags) { [Dependabot::GitRef.new(name: "run/v3-rc.1", commit_sha: commit)] }
+            let(:tag_refs) { [["run/v3-rc.1", commit]] }
 
             it "resolves the prerelease within the matching tag path" do
               expect(comparator.version_for_current_ref(commit, "run/v2.0.0", source_checker))
@@ -4256,7 +4270,7 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
             end
 
             context "when it has multiple dotted identifiers" do
-              let(:tags) { [Dependabot::GitRef.new(name: "run/v3-rc.1.2", commit_sha: commit)] }
+              let(:tag_refs) { [["run/v3-rc.1.2", commit]] }
 
               it "resolves the complete major prerelease within the matching tag path" do
                 expect(comparator.version_for_current_ref(commit, "run/v2.0.0", source_checker))
@@ -4266,7 +4280,7 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
           end
 
           context "when the prerelease identifier contains a hyphen" do
-            let(:tags) { [Dependabot::GitRef.new(name: "run/v3-beta-1", commit_sha: commit)] }
+            let(:tag_refs) { [["run/v3-beta-1", commit]] }
 
             it "resolves the prerelease within the matching tag path" do
               expect(comparator.version_for_current_ref(commit, "run/v2.0.0", source_checker))
@@ -4432,61 +4446,69 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
     end
   end
 
-  describe "latest version finder caching" do
-    let(:finder_factory) do
-      Dependabot::GithubActions::UpdateChecker::LatestVersionFinderFactory.new(
+  describe "per-ref finder caching" do
+    let(:dependency_name) { "actions/checkout" }
+    let(:upload_pack_fixture) { "checkout" }
+    let(:ref) { "release-2.0.0" }
+    let(:source) { dependency_source.merge(ref: ref) }
+    let(:workflow) { Dependabot::DependencyFile.new(name: ".github/workflows/workflow.yml", content: "") }
+    let(:lockfile) do
+      Dependabot::DependencyFile.new(
+        name: ".github/workflows/actions.lock",
+        content: <<~LOCK
+          version: v0.0.2
+          workflows:
+            ".github/workflows/workflow.yml":
+              - "actions/checkout@#{ref}"
+              - "actions/checkout@#{ref}"
+          dependencies: {}
+        LOCK
+      )
+    end
+    let(:dependency) do
+      Dependabot::Dependency.new(
+        name: dependency_name,
+        version: "2.0.0",
+        package_manager: "github_actions",
+        requirements: Array.new(2) do
+          {
+            requirement: nil,
+            groups: [],
+            file: workflow.name,
+            source: source,
+            metadata: { declaration_string: "#{dependency_name}@#{ref}" }
+          }
+        end
+      )
+    end
+    let(:checker) do
+      described_class.new(
         dependency: dependency,
+        dependency_files: [workflow, lockfile],
         credentials: credentials,
-        dependency_files: [],
         security_advisories: [],
         ignored_versions: [],
         raise_on_ignored: false,
-        cooldown_options: nil,
-        git_metadata_fetcher: instance_double(Dependabot::GitMetadataFetcher)
+        update_cooldown: nil,
+        options: {}
       )
     end
-    let(:finder) { instance_double(Dependabot::GithubActions::UpdateChecker::LatestVersionFinder) }
-    let(:built_finders) do
-      Array.new(3) { instance_double(Dependabot::GithubActions::UpdateChecker::LatestVersionFinder) }
+
+    before do
+      pack = fixture("git", "upload_packs", upload_pack_fixture).gsub("refs/tags/v", "refs/tags/release-")
+      stub_request(:get, service_pack_url).to_return(
+        status: 200, body: pack, headers: { "content-type" => "application/x-git-upload-pack-advertisement" }
+      )
     end
-    let(:minimum_version) { Dependabot::GithubActions::Version.new("2.0.0") }
-    let(:different_minimum_version) { Dependabot::GithubActions::Version.new("2.1.0") }
-    let(:different_source) { dependency_source.merge(url: "https://github.com/actions/other") }
 
-    it "caches each source, ref, and minimum-version combination" do
-      allow(finder_factory).to receive(:build).and_return(*built_finders)
+    it "builds one source finder for repeated prefixed refs" do
+      expect(Dependabot::GithubActions::UpdateChecker::LatestVersionFinder)
+        .to receive(:new).once.and_call_original
 
-      first_finder = finder_factory.for_source(
-        dependency_source,
-        "v2.0.0",
-        minimum_version: minimum_version
-      )
-      finder_factory.for_source(
-        dependency_source,
-        "v2.0.0",
-        minimum_version: minimum_version
-      )
-      same_key_finder = finder_factory.for_source(
-        dependency_source,
-        "v2.0.0",
-        minimum_version: minimum_version
-      )
-      different_source_finder = finder_factory.for_source(
-        different_source,
-        "v2.0.0",
-        minimum_version: minimum_version
-      )
-      different_minimum_finder = finder_factory.for_source(
-        dependency_source,
-        "v2.0.0",
-        minimum_version: different_minimum_version
-      )
+      refs = checker.updated_requirements.map { |requirement| requirement.source_string("ref") }
 
-      expect(same_key_finder).to equal(first_finder)
-      expect(different_source_finder).not_to equal(first_finder)
-      expect(different_minimum_finder).not_to equal(first_finder)
-      expect(different_source_finder).not_to equal(different_minimum_finder)
-      expect(finder_factory).to have_received(:build).exactly(3).times
+      expect(refs).to all(start_with("release-"))
+      expect(refs).not_to include(ref)
     end
   end
 end

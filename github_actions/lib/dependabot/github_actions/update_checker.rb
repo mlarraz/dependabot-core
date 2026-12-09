@@ -23,12 +23,10 @@ module Dependabot
       GitSource = T.type_alias { T::Hash[Symbol, String] }
 
       require_relative "update_checker/ref_classifier"
+      require_relative "update_checker/ref_resolver"
       require_relative "update_checker/latest_version_finder"
-      require_relative "update_checker/latest_version_finder_factory"
       require_relative "update_checker/security_update_ref"
-      require_relative "update_checker/tag_ref_resolver"
       require_relative "update_checker/version_comparator"
-      require_relative "update_checker/date_tag_ref_resolver"
 
       sig { override.returns(T.nilable(T.any(String, Gem::Version))) }
       def latest_version
@@ -37,7 +35,7 @@ module Dependabot
             finder = T.must(latest_version_finder)
             latest = finder.latest_release_version
             selected_tag = if latest.is_a?(String)
-                             date_tag_ref_resolver.latest_date_tag_for_unpinned_sha(
+                             version_comparator.latest_date_tag_for_unpinned_sha(
                                git_commit_checker,
                                finder,
                                finder.latest_version_tag,
@@ -162,7 +160,7 @@ module Dependabot
       def latest_version_finder
         @latest_version_finder ||=
           T.let(
-            latest_version_finder_factory.build(dependency),
+            build_latest_version_finder(dependency),
             T.nilable(Dependabot::GithubActions::UpdateChecker::LatestVersionFinder)
           )
       end
@@ -186,35 +184,36 @@ module Dependabot
 
         source_checker = git_helper.git_commit_checker_for(source)
         classification = RefClassifier.new(ref: ref, source_checker: source_checker) if ref == source.fetch(:ref, nil)
-        ref_is_version = if classification && ref == classification.ref
-                           classification.version_or_date_tag?
-                         else
-                           RefClassifier.tag_version?(ref)
-                         end
-        return T.must(latest_version_finder) unless ref_is_version
+        return T.must(latest_version_finder) unless RefClassifier.version_ref?(ref, classification: classification)
 
-        latest_version_finder_factory.for_source(
-          source,
-          ref,
-          minimum_version: minimum_version,
-          ref_classifier: classification
-        )
+        version_comparator.ref_resolver.source_finder(source, ref, minimum_version) do
+          build_latest_version_finder(
+            RefResolver.source_dependency(dependency, source, ref),
+            minimum_version: minimum_version,
+            ref_classifier: classification
+          )
+        end
       end
 
-      sig { returns(LatestVersionFinderFactory) }
-      def latest_version_finder_factory
-        @latest_version_finder_factory ||= T.let(
-          LatestVersionFinderFactory.new(
-            dependency: dependency,
-            credentials: credentials,
-            dependency_files: dependency_files,
-            security_advisories: security_advisories,
-            ignored_versions: ignored_versions,
-            raise_on_ignored: raise_on_ignored,
-            cooldown_options: update_cooldown,
-            git_metadata_fetcher: git_metadata_fetcher
-          ),
-          T.nilable(LatestVersionFinderFactory)
+      sig do
+        params(
+          dependency: Dependabot::Dependency,
+          minimum_version: T.nilable(Dependabot::Version),
+          ref_classifier: T.nilable(RefClassifier)
+        ).returns(LatestVersionFinder)
+      end
+      def build_latest_version_finder(dependency, minimum_version: nil, ref_classifier: nil)
+        LatestVersionFinder.new(
+          dependency: dependency,
+          credentials: credentials,
+          dependency_files: dependency_files,
+          security_advisories: security_advisories,
+          ignored_versions: ignored_versions,
+          raise_on_ignored: raise_on_ignored,
+          cooldown_options: update_cooldown,
+          git_metadata_fetcher: git_metadata_fetcher,
+          minimum_version: minimum_version,
+          ref_classifier: ref_classifier
         )
       end
 
@@ -394,7 +393,7 @@ module Dependabot
         ).returns(T.nilable(String))
       end
       def latest_commit_sha(source_checker, finder, classification)
-        date_tag_ref_resolver.latest_commit_sha(
+        version_comparator.latest_commit_sha(
           source_checker,
           finder,
           classification: classification,
@@ -407,14 +406,6 @@ module Dependabot
         @version_comparator ||= T.let(
           VersionComparator.new(git_metadata_fetcher: git_metadata_fetcher),
           T.nilable(VersionComparator)
-        )
-      end
-
-      sig { returns(DateTagRefResolver) }
-      def date_tag_ref_resolver
-        @date_tag_ref_resolver ||= T.let(
-          DateTagRefResolver.new(version_comparator: version_comparator),
-          T.nilable(DateTagRefResolver)
         )
       end
 
