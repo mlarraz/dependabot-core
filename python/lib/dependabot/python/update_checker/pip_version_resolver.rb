@@ -297,16 +297,24 @@ module Dependabot
 
           parsed = requirement_string.match(
             /\A#{RequirementParser::NAME_WITH_EXTRAS}\s*
-              (?<requirements>\(\s*===?\s*[^\s()]+\s*\)|===?\s*[^\s;\#]+)\z/xo
+              (?<requirements>\(\s*(?:===|==|>=|<=|~=|!=|>|<)\s*[^()]+\s*\)|
+                (?:===|==|>=|<=|~=|!=|>|<)\s*[^;\#]+)\z/xo
           )
           return nil unless parsed
 
           requirement = T.must(parsed[:requirements]).delete_prefix("(").delete_suffix(")").strip
-          pin = requirement.match(/\A(?<operator>===|==)\s*(?<version>\S+)\z/)
+          pin = requirement.split(",").filter_map do |specifier|
+            match = specifier.strip.match(/\A(?<operator>===|==)\s*(?<version>\S+)\z/)
+            next unless match
+
+            version = T.must(match[:version])
+            next unless match[:operator] == "===" || Python::Version.correct?(version)
+
+            [T.must(match[:operator]), version]
+          end.first
           return nil unless pin
 
-          version = T.must(pin[:version])
-          return nil unless pin[:operator] == "===" || Python::Version.correct?(version)
+          version = pin[1]
 
           dep_name = NameNormaliser.normalise(T.must(parsed[:name]))
           return nil if dep_name == NameNormaliser.normalise(dependency.name)
@@ -459,8 +467,13 @@ module Dependabot
           requirement_constraints = requirement_constraint_declaration_files.flat_map do |file|
             requirement_constraints_from_file(file)
           end
+          constraints_roots = dependency_files.filter_map do |file|
+            name = normalize_path(file.name)
+            name if File.basename(name).start_with?("constraints")
+          end
 
-          declared_constraints = (pyproject_constraints + requirement_constraints).map { |path| normalize_path(path) }
+          declared_constraints = pyproject_constraints + requirement_constraints + constraints_roots
+          declared_constraints = declared_constraints.map { |path| normalize_path(path) }
           @constraints_files = with_nested_constraints(declared_constraints)
           @constraints_files
         end

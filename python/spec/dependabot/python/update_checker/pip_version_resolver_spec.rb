@@ -147,6 +147,8 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
         "requests===2.31.0 \\\n  --hash=sha256:abc" => "2.31.0",
         "requests===2.31.0-legacy" => "2.31.0-legacy",
         "requests===legacy/build?revision=1" => "legacy/build?revision=1",
+        "requests==2.31.0, <=3.0.0" => "2.31.0",
+        "requests<=3.0.0,==2.31.0" => "2.31.0",
         "requests==0!2.31.0" => "0!2.31.0",
         "requests==2.31.0+local_build" => "2.31.0+local_build",
         "requests==2.31.0; python_version >= '3.10' --hash=sha256:abc" => "2.31.0",
@@ -342,6 +344,23 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
         let(:constraints_file_content) { "-cnested/pins.txt\n" }
 
         it "follows the compact reference" do
+          expect(latest_resolvable_version).to be_nil
+        end
+      end
+
+      context "when only a constraints file declares nested pins" do
+        let(:dependency_files) do
+          [
+            Dependabot::DependencyFile.new(name: "constraints.txt", content: "-c nested/pins.txt\n"),
+            Dependabot::DependencyFile.new(name: "nested/pins.txt", content: "requests==2.31.0\ndjango==1.2.4\n"),
+            python_version_file
+          ]
+        end
+        let(:dependency_requirements) do
+          [{ file: "nested/pins.txt", requirement: "==1.2.4", groups: [], source: nil }]
+        end
+
+        it "uses constraints files as traversal roots" do
           expect(latest_resolvable_version).to be_nil
         end
       end
