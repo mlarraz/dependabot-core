@@ -96,7 +96,7 @@ module Dependabot
         ).returns(String)
       end
       def security_finder_ref(current_version, current_ref, release_tag, source_checker)
-        return current_ref if current_ref && version_class.correct?(current_ref)
+        return current_ref if current_ref && !source_checker.pinned_ref_looks_like_commit_sha?
 
         if current_ref && source_checker.pinned_ref_looks_like_commit_sha?
           version_comparator.version_tag_for_current_ref(current_ref, release_tag, current_version) ||
@@ -129,6 +129,9 @@ module Dependabot
 
         date_version = date_ref.match(Dependabot::GitCommitChecker::VERSION_REGEX)&.[](:version)
         return [true, nil] unless date_version
+        return [true, nil] unless security_advisories.any? do |advisory|
+          advisory.vulnerable?(version_class.new(date_version))
+        end
 
         finder_source = if source_checker.pinned_ref_looks_like_commit_sha?
                           source.merge(ref: date_ref)

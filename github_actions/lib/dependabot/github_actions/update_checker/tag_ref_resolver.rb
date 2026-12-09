@@ -4,6 +4,7 @@
 require "sorbet-runtime"
 
 require "dependabot/git_commit_checker"
+require "dependabot/github_actions/update_checker"
 
 module Dependabot
   module GithubActions
@@ -47,7 +48,7 @@ module Dependabot
             tag_name = tag_name_for_ref(candidate.name, reference_tag)
             candidate.commit_sha == commit &&
               tag_prefix(tag_name) == tag_prefix(reference_tag) &&
-              parsed_tag_version(tag_name) == version
+              parsed_tag_version(tag_name)&.segments == version.segments
           end
           tag && tag_name_for_ref(tag.name, reference_tag)
         end

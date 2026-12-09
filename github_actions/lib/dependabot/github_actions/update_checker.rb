@@ -381,7 +381,11 @@ module Dependabot
         return true if source_checker.local_tag_for_pinned_sha
 
         ref = source_checker.dependency_source_details&.ref
-        !!(ref && tag && version_comparator.version_for_current_ref(ref, tag.tag, source_checker))
+        !!(
+          ref && tag &&
+            (version_comparator.ref_has_version_tag?(ref, tag.tag, source_checker) ||
+              version_comparator.version_for_current_ref(ref, tag.tag, source_checker))
+        )
       end
 
       sig { returns(VersionComparator) }
