@@ -240,8 +240,11 @@ module Dependabot
 
         sig { params(raw_file: String, normalized_file: String).returns(T::Boolean) }
         def constraints_file?(raw_file, normalized_file)
+          exact_file_exists = dependency_files.any? { |file| normalize_path(file.name) == normalized_file }
+
           constraints_files.include?(normalized_file) ||
-            (File.dirname(raw_file) == "." && constraints_file_basenames.include?(File.basename(normalized_file))) ||
+            (!exact_file_exists && File.dirname(raw_file) == "." &&
+              constraints_file_basenames.include?(File.basename(normalized_file))) ||
             File.basename(normalized_file).start_with?("constraints")
         end
 

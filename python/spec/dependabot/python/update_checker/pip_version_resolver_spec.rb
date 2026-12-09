@@ -340,6 +340,27 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
         end
       end
 
+      context "when a nested constraints tree has the same basename as a root requirements file" do
+        let(:dependency_files) do
+          [
+            Dependabot::DependencyFile.new(
+              name: "requirements.txt",
+              content: "django==1.2.4\nrequests==2.31.0\n"
+            ),
+            Dependabot::DependencyFile.new(name: "services/api/constraints.txt", content: "-c requirements.txt\n"),
+            Dependabot::DependencyFile.new(name: "services/api/requirements.txt", content: "requests==2.31.0\n"),
+            python_version_file
+          ]
+        end
+        let(:dependency_requirements) do
+          [{ file: "requirements.txt", requirement: "==1.2.4", groups: [], source: nil }]
+        end
+
+        it "does not treat the exact root requirements file as a nested constraint by basename" do
+          expect(latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
+        end
+      end
+
       context "with a compact short constraint option" do
         let(:constraints_file_content) { "-cnested/pins.txt\n" }
 
