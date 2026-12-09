@@ -208,21 +208,40 @@ module Dependabot
           pyproject_pins = pinned_pyproject_dependencies
           return false if pyproject_pins.none? && pyproject_scope_ambiguous_for_constraints?
 
-          pinned_dependencies = (pyproject_pins + pinned_constraints_file_dependencies).uniq
+          constraints_pins = pinned_constraints_file_dependencies
+          pinned_dependencies = (pyproject_pins + constraints_pins).uniq
           return true if pinned_dependencies.none?
 
           pinned_dependencies.all? do |name, version|
-            requirements, metadata_available = transitive_requirement_for(name: name, version: version)
-            next false unless metadata_available
-            next true if requirements.empty?
+            compatible_with_pinned_dependency?(
+              name: name,
+              version: version,
+              candidate: candidate,
+              metadata_required: pyproject_pins.include?([name, version])
+            )
+          end
+        end
 
-            requirements.all? do |requirement|
-              Python::Requirement.new(requirement).satisfied_by?(candidate)
-            rescue Gem::Requirement::BadRequirementError
-              # If one metadata requirement is unsupported, ignore it but still
-              # enforce any other valid constraints for this dependency.
-              true
-            end
+        sig do
+          params(
+            name: String,
+            version: String,
+            candidate: Dependabot::Version,
+            metadata_required: T::Boolean
+          ).returns(T::Boolean)
+        end
+        def compatible_with_pinned_dependency?(name:, version:, candidate:, metadata_required:)
+          requirements, metadata_available = transitive_requirement_for(name: name, version: version)
+          return true unless metadata_available || metadata_required
+          return false unless metadata_available
+          return true if requirements.empty?
+
+          requirements.all? do |requirement|
+            Python::Requirement.new(requirement).satisfied_by?(candidate)
+          rescue Gem::Requirement::BadRequirementError
+            # If one metadata requirement is unsupported, ignore it but still
+            # enforce any other valid constraints for this dependency.
+            true
           end
         end
 
@@ -483,6 +502,8 @@ module Dependabot
 
         sig { params(paths: T::Array[String]).returns(T::Array[String]) }
         def with_nested_constraints(paths)
+          return [] if paths.empty?
+
           files_by_path = dependency_files.to_h { |file| [normalize_path(file.name), file] }
           visited = T.let([], T::Array[String])
           queue = paths.dup

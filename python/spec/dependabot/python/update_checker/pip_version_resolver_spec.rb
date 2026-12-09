@@ -198,7 +198,7 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
       expect(a_request(:get, %r{https://pypi.org/pypi/requests/})).not_to have_been_made
     end
 
-    it "blocks the update when a pinned package's metadata is malformed, parsing it once across resolvers" do
+    it "allows updates when constraints-only pin metadata is malformed, parsing it once across resolvers" do
       stub_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/").to_return(status: 200, body: "<html>")
       allow(described_class).to receive(:metadata_from).and_call_original
       other_resolver = described_class.new(
@@ -209,8 +209,8 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
         security_advisories: security_advisories
       )
 
-      expect(latest_resolvable_version).to be_nil
-      expect(other_resolver.latest_resolvable_version).to be_nil
+      expect(latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
+      expect(other_resolver.latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
       expect(described_class).to have_received(:metadata_from).once
     end
 
@@ -514,7 +514,7 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
       expect(a_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/")).to have_been_made.once
     end
 
-    it "does not cache failed registry responses across resolvers" do
+    it "allows updates on failed constraints-only metadata lookups without caching the failure" do
       stub_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/")
         .to_return({ status: 503 }, { status: 200, body: { info: { requires_dist: [] } }.to_json })
       other_resolver = described_class.new(
@@ -525,8 +525,54 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
         security_advisories: security_advisories
       )
 
-      expect(latest_resolvable_version).to be_nil
+      expect(latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
       expect(other_resolver.latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
+    end
+
+    it "allows updates when metadata for a constraints-only pin is unavailable" do
+      stub_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/")
+        .to_return(status: 403, body: "Forbidden")
+      allow(Dependabot.logger).to receive(:warn).and_call_original
+
+      expect(latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
+      security_resolver = described_class.new(
+        dependency: dependency,
+        dependency_files: dependency_files,
+        credentials: credentials,
+        ignored_versions: ignored_versions,
+        security_advisories: [
+          Dependabot::SecurityAdvisory.new(
+            dependency_name: dependency_name,
+            package_manager: "pip",
+            vulnerable_versions: [Dependabot::Python::Requirement.new("<= 2.1.0")]
+          )
+        ]
+      )
+      expect(security_resolver.lowest_resolvable_security_fix_version).to eq(Gem::Version.new("2.1.1"))
+      expect(Dependabot.logger).to have_received(:warn)
+        .with("Unexpected python dependency metadata response 403 for requests@2.31.0").at_least(:once)
+    end
+
+    context "when the pin is also declared in pyproject" do
+      let(:dependency_files) { [constraints_file, pyproject_file, python_version_file] }
+      let(:pyproject_file) do
+        Dependabot::DependencyFile.new(
+          name: "pyproject.toml",
+          content: <<~TOML
+            [project]
+            dependencies = ["requests==2.31.0"]
+            [tool.pip]
+            constraints = ["constraints.txt"]
+          TOML
+        )
+      end
+
+      it "continues to block updates when pin metadata is unavailable" do
+        stub_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/")
+          .to_return(status: 403, body: "Forbidden")
+
+        expect(latest_resolvable_version).to be_nil
+      end
     end
 
     context "when the pinned package requires the dependency in parentheses" do
