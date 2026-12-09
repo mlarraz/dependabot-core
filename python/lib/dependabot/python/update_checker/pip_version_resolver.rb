@@ -494,7 +494,9 @@ module Dependabot
             normalized_name = normalize_path(file.name)
 
             requirement_paths.include?(normalized_name) ||
-              directories.include?(File.dirname(normalized_name))
+              directories.include?(File.dirname(normalized_name)) ||
+              with_nested_constraints(requirement_constraints_from_file(file))
+                .any? { |path| requirement_paths.include?(path) }
           end
         end
 
@@ -571,7 +573,7 @@ module Dependabot
         sig { params(line: String).returns(T.nilable(String)) }
         def constraint_path_from_line(line)
           match = line.match(
-            /^\s*(?:-c|--constraint)(?:\s+|=)(?:"(?<double>[^"]+)"|'(?<single>[^']+)'|(?<plain>[^\s'\"]+))/
+            /^\s*(?:-c(?:\s+|=)?|--constraint(?:\s+|=))(?:"(?<double>[^"]+)"|'(?<single>[^']+)'|(?<plain>[^\s'\"]+))/
           )
           return nil unless match
 
@@ -605,6 +607,14 @@ module Dependabot
 
         sig { params(requirement_string: String).returns(T.nilable(String)) }
         def parse_target_requirement(requirement_string)
+          name_match = requirement_string.match(
+            /\A\s*(?<name>[A-Za-z0-9][A-Za-z0-9._\-]*)(?:\[[^\]]+\])?/
+          )
+          return nil unless name_match
+
+          normalized_name = NameNormaliser.normalise(T.must(name_match[:name]))
+          return nil if normalized_name != NameNormaliser.normalise(dependency.name)
+
           package_requirement, marker = split_requirement_and_marker(requirement_string)
           return nil unless marker_satisfied_for_python?(marker)
           return nil if package_requirement.nil?
@@ -614,8 +624,6 @@ module Dependabot
               (?:\((?<parenthesised>[^)]*)\)|(?<bare>[<>=!~].*))?\z/x
           )
           return nil unless match
-
-          return nil unless NameNormaliser.normalise(T.must(match[:name])) == NameNormaliser.normalise(dependency.name)
 
           (match[:parenthesised] || match[:bare])&.strip
         end

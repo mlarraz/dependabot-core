@@ -285,6 +285,68 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
       end
     end
 
+    context "when constraints are referenced from a root requirements file without a pyproject" do
+      let(:dependency_files) do
+        [
+          Dependabot::DependencyFile.new(name: "requirements.txt", content: requirements_content),
+          Dependabot::DependencyFile.new(name: "constraints.txt", content: constraints_file_content),
+          Dependabot::DependencyFile.new(name: "nested/pins.txt", content: "requests==2.31.0\ndjango==1.2.4\n"),
+          python_version_file
+        ]
+      end
+      let(:dependency_requirements) do
+        [{ file: "nested/pins.txt", requirement: "==1.2.4", groups: [], source: nil }]
+      end
+      let(:requirements_content) { "-c constraints.txt\n" }
+      let(:constraints_file_content) { "-c nested/pins.txt\n" }
+
+      it "checks peer pins from the nested file" do
+        expect(latest_resolvable_version).to be_nil
+      end
+
+      context "with a direct reference to the nested file" do
+        let(:requirements_content) { "-c nested/pins.txt\n" }
+        let(:dependency_files) do
+          [
+            Dependabot::DependencyFile.new(name: "requirements.txt", content: requirements_content),
+            Dependabot::DependencyFile.new(name: "nested/pins.txt", content: "requests==2.31.0\ndjango==1.2.4\n"),
+            python_version_file
+          ]
+        end
+
+        it "checks peer pins from the directly referenced file" do
+          expect(latest_resolvable_version).to be_nil
+        end
+      end
+
+      context "when a root requirements file references unrelated nested pins" do
+        let(:dependency_files) do
+          [
+            Dependabot::DependencyFile.new(name: "requirements.txt", content: "-c other/pins.txt\n"),
+            Dependabot::DependencyFile.new(name: "other/pins.txt", content: "requests==2.31.0\n"),
+            Dependabot::DependencyFile.new(name: "nested/requirements.in", content: "django==1.2.4\n"),
+            python_version_file
+          ]
+        end
+        let(:dependency_requirements) do
+          [{ file: "nested/requirements.in", requirement: "==1.2.4", groups: [], source: nil }]
+        end
+        let(:requires_dist) { ["django<2"] }
+
+        it "does not apply constraints from unrelated requirements roots" do
+          expect(latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
+        end
+      end
+
+      context "with a compact short constraint option" do
+        let(:constraints_file_content) { "-cnested/pins.txt\n" }
+
+        it "follows the compact reference" do
+          expect(latest_resolvable_version).to be_nil
+        end
+      end
+    end
+
     context "when nested constraints belong to one of multiple pyprojects" do
       let(:requires_dist) { ["django>=1.2"] }
       let(:dependency_files) do
@@ -322,6 +384,34 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
         expect(latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
         expect(resolver.lowest_resolvable_security_fix_version).not_to be_nil
       end
+    end
+
+    it "does not parse markers for unrelated metadata dependencies" do
+      constraints_file.content = "requests==2.31.0\n"
+      stub_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/")
+        .to_return(
+          status: 200,
+          body: { info: { requires_dist: ["idna>=2; invalid marker syntax", "django<2"] } }.to_json
+        )
+      evaluator = Dependabot::Python::MarkerEvaluator.new
+      allow(evaluator).to receive(:split_requirement_and_marker).and_call_original
+      allow(Dependabot::Python::MarkerEvaluator).to receive(:new).and_return(evaluator)
+      other_dependency = Dependabot::Dependency.new(
+        name: "django",
+        version: "1.2.4",
+        requirements: dependency_requirements,
+        package_manager: "pip"
+      )
+      target_resolver = described_class.new(
+        dependency: other_dependency,
+        dependency_files: dependency_files,
+        credentials: credentials,
+        ignored_versions: ignored_versions,
+        security_advisories: security_advisories
+      )
+
+      expect(target_resolver.latest_resolvable_version).to be_nil
+      expect(evaluator).to have_received(:split_requirement_and_marker).twice
     end
 
     it "does not share cached metadata across credential scopes" do
