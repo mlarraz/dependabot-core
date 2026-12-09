@@ -23,6 +23,8 @@ module Dependabot
       GitSource = T.type_alias { T::Hash[Symbol, String] }
 
       require_relative "update_checker/latest_version_finder"
+      require_relative "update_checker/latest_version_finder_factory"
+      require_relative "update_checker/security_update_ref"
       require_relative "update_checker/version_comparator"
 
       sig { override.returns(T.nilable(T.any(String, Gem::Version))) }
@@ -113,42 +115,6 @@ module Dependabot
         )
       end
 
-      sig do
-        params(
-          finder: LatestVersionFinder,
-          source: T.nilable(GitSource),
-          current_ref: T.nilable(String),
-          source_checker: Dependabot::GitCommitChecker
-        ).returns([T::Boolean, T.nilable(String)])
-      end
-      def security_update_ref(finder:, source:, current_ref:, source_checker:)
-        lowest_fix = finder.lowest_security_fix_release
-        return [false, nil] unless lowest_fix
-
-        current_version = if current_ref
-                            version_comparator.version_for_current_ref(
-                              current_ref,
-                              lowest_fix.details.tag,
-                              source_checker
-                            )
-                          end
-        if current_version && source
-          version = version_class.new(current_version.to_s)
-          return [true, nil] unless security_advisories.any? { |advisory| advisory.vulnerable?(version) }
-
-          source_finder = latest_version_finder_for(source, ref: version.to_s)
-          new_tag = source_finder.lowest_security_fix_release
-          return [true, nil] unless new_tag
-
-          return [
-            true,
-            ref_for_release(new_tag.details, current_ref: current_ref, source_checker: source_checker)
-          ]
-        end
-
-        [true, ref_for_release(lowest_fix.details, current_ref: current_ref, source_checker: source_checker)]
-      end
-
       # A requirement is "onboarded" when the repo carries an `actions.lock` that is
       # authoritative for the requirement's workflow. Only onboarded requirements get
       # per-source precision selection; everything else flows through the combined
@@ -179,7 +145,7 @@ module Dependabot
       def latest_version_finder
         @latest_version_finder ||=
           T.let(
-            build_latest_version_finder(dependency),
+            latest_version_finder_factory.build(dependency),
             T.nilable(Dependabot::GithubActions::UpdateChecker::LatestVersionFinder)
           )
       end
@@ -190,26 +156,34 @@ module Dependabot
       # requirement to the coarsest precision). Finders remain scoped per ref, but share
       # one repository metadata fetcher. Falls back to the combined finder for sources
       # whose ref is not a version (SHA / branch), where precision has no meaning.
-      sig { params(source: T.nilable(GitSource), ref: T.nilable(String)).returns(LatestVersionFinder) }
-      def latest_version_finder_for(source, ref: nil)
+      sig do
+        params(
+          source: T.nilable(GitSource),
+          ref: T.nilable(String),
+          minimum_version: T.nilable(Dependabot::Version)
+        ).returns(LatestVersionFinder)
+      end
+      def latest_version_finder_for(source, ref: nil, minimum_version: nil)
         ref ||= source&.fetch(:ref, nil)
         return T.must(latest_version_finder) unless source && ref && version_class.correct?(ref)
 
-        @latest_version_finder_for ||= T.let({}, T.nilable(T::Hash[[GitSource, String], LatestVersionFinder]))
-        @latest_version_finder_for[[source, ref]] ||= build_latest_version_finder(per_source_dependency(source, ref))
+        latest_version_finder_factory.for_source(source, ref, minimum_version: minimum_version)
       end
 
-      sig { params(dep: Dependabot::Dependency).returns(LatestVersionFinder) }
-      def build_latest_version_finder(dep)
-        LatestVersionFinder.new(
-          dependency: dep,
-          credentials: credentials,
-          dependency_files: dependency_files,
-          security_advisories: security_advisories,
-          ignored_versions: ignored_versions,
-          raise_on_ignored: raise_on_ignored,
-          cooldown_options: update_cooldown,
-          git_metadata_fetcher: git_metadata_fetcher
+      sig { returns(LatestVersionFinderFactory) }
+      def latest_version_finder_factory
+        @latest_version_finder_factory ||= T.let(
+          LatestVersionFinderFactory.new(
+            dependency: dependency,
+            credentials: credentials,
+            dependency_files: dependency_files,
+            security_advisories: security_advisories,
+            ignored_versions: ignored_versions,
+            raise_on_ignored: raise_on_ignored,
+            cooldown_options: update_cooldown,
+            git_metadata_fetcher: git_metadata_fetcher
+          ),
+          T.nilable(LatestVersionFinderFactory)
         )
       end
 
@@ -223,24 +197,6 @@ module Dependabot
             credentials: credentials
           ),
           T.nilable(Dependabot::GitMetadataFetcher)
-        )
-      end
-
-      # A synthetic single-requirement dependency whose version mirrors the precision
-      # of `source[:ref]`. The downstream precision machinery keys entirely off
-      # `dependency.version`, so this is what makes per-source precision selection work
-      # without touching the shared combined dependency reported up to the rest of the
-      # update.
-      sig do
-        params(source: GitSource, ref: String)
-          .returns(Dependabot::Dependency)
-      end
-      def per_source_dependency(source, ref)
-        Dependabot::Dependency.new(
-          name: dependency.name,
-          version: Dependabot::GithubActions::Version.remove_leading_v(ref).to_s,
-          requirements: [{ requirement: nil, groups: [], source: source, file: nil, metadata: {} }],
-          package_manager: dependency.package_manager
         )
       end
 

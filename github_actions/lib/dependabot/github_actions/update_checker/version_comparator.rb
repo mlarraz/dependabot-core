@@ -31,6 +31,12 @@ module Dependabot
           date_tag_downgrade = compare_date_tags(release.tag, current_ref)
           return date_tag_downgrade unless date_tag_downgrade.nil?
 
+          release_commit_sha = release.commit_sha
+          if release_commit_sha && source_checker.pinned_ref_looks_like_commit_sha?
+            date_commit_downgrade = compare_date_tagged_commits(release_commit_sha, current_ref, release.tag)
+            return date_commit_downgrade unless date_commit_downgrade.nil?
+          end
+
           current_version = version_for_current_ref(current_ref, release.tag, source_checker)
           return false unless current_version
 
@@ -178,6 +184,11 @@ module Dependabot
           source_checker.ref_looks_like_commit_sha?(updated_ref)
         end
 
+        sig { params(ref: String).returns(T::Boolean) }
+        def date_tag?(ref)
+          !date_tag_version(ref).nil?
+        end
+
         private
 
         sig { returns(Dependabot::GitMetadataFetcher) }
@@ -254,7 +265,9 @@ module Dependabot
           return version if version.segments.length >= 3 || version.prerelease?
 
           resolved_version = version_for_commit(commit, tag, version_prefix: version)
-          return resolved_version if resolved_version && resolved_version.segments.length >= 3
+          if resolved_version && (allow_unresolved_alias || resolved_version.segments.length >= 3)
+            return resolved_version
+          end
 
           version if allow_unresolved_alias
         end

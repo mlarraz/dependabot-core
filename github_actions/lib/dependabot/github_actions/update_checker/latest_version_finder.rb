@@ -34,7 +34,8 @@ module Dependabot
             raise_on_ignored: T::Boolean,
             options: T::Hash[Symbol, T.untyped],
             cooldown_options: T.nilable(Dependabot::Package::ReleaseCooldownOptions),
-            git_metadata_fetcher: T.nilable(Dependabot::GitMetadataFetcher)
+            git_metadata_fetcher: T.nilable(Dependabot::GitMetadataFetcher),
+            minimum_version: T.nilable(Dependabot::Version)
           ).void
         end
         def initialize(
@@ -46,7 +47,8 @@ module Dependabot
           raise_on_ignored:,
           options: {},
           cooldown_options: nil,
-          git_metadata_fetcher: nil
+          git_metadata_fetcher: nil,
+          minimum_version: nil
         )
           @dependency          = dependency
           @dependency_files    = dependency_files
@@ -57,6 +59,7 @@ module Dependabot
           @options             = options
           @cooldown_options = cooldown_options
           @git_metadata_fetcher = git_metadata_fetcher
+          @minimum_version = minimum_version
 
           @git_helper = T.let(git_helper, Dependabot::GithubActions::Helpers::Githelper)
           super(
@@ -167,7 +170,8 @@ module Dependabot
                           ignored_versions: ignored_versions,
                           raise_on_ignored: raise_on_ignored,
                           security_advisories: security_advisories,
-                          git_metadata_fetcher: @git_metadata_fetcher
+                          git_metadata_fetcher: @git_metadata_fetcher,
+                          minimum_version: @minimum_version
                         ),
             T.nilable(Dependabot::GithubActions::Package::PackageDetailsFetcher)
           )

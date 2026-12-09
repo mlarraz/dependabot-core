@@ -34,7 +34,8 @@ module Dependabot
             ignored_versions: T::Array[String],
             raise_on_ignored: T::Boolean,
             security_advisories: T::Array[Dependabot::SecurityAdvisory],
-            git_metadata_fetcher: T.nilable(Dependabot::GitMetadataFetcher)
+            git_metadata_fetcher: T.nilable(Dependabot::GitMetadataFetcher),
+            minimum_version: T.nilable(Dependabot::Version)
           ).void
         end
         def initialize(
@@ -43,7 +44,8 @@ module Dependabot
           ignored_versions: [],
           raise_on_ignored: false,
           security_advisories: [],
-          git_metadata_fetcher: nil
+          git_metadata_fetcher: nil,
+          minimum_version: nil
         )
           @dependency = dependency
           @credentials = credentials
@@ -51,6 +53,7 @@ module Dependabot
           @ignored_versions = ignored_versions
           @security_advisories = security_advisories
           @git_metadata_fetcher = git_metadata_fetcher
+          @minimum_version = minimum_version
 
           @git_helper = T.let(git_helper, Dependabot::GithubActions::Helpers::Githelper)
         end
@@ -261,9 +264,10 @@ module Dependabot
           params(tags_array: T::Array[ReleaseCandidate]).returns(T::Array[ReleaseCandidate])
         end
         def filter_lower_tags(tags_array)
-          return tags_array unless current_version
+          minimum_version = @minimum_version || current_version
+          return tags_array unless minimum_version
 
-          tags_array.select { |tag| tag.version > current_version }
+          tags_array.select { |tag| tag.version > minimum_version }
         end
 
         sig { returns(T::Boolean) }
