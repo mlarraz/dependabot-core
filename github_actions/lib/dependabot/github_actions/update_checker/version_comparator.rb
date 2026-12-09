@@ -32,7 +32,8 @@ module Dependabot
           current_ref ||= source_checker.dependency_source_details&.ref
           return false unless current_ref
 
-          date_tag_downgrade = compare_date_tags(release.tag, current_ref)
+          date_tag_downgrade = compare_date_tags(release.tag, current_ref) unless
+            source_checker.pinned_ref_looks_like_commit_sha?
           return date_tag_downgrade unless date_tag_downgrade.nil?
 
           release_commit_sha = release.commit_sha
@@ -194,16 +195,11 @@ module Dependabot
         end
 
         sig do
-          params(ref: String, reference_tag: String)
+          params(ref: String, reference_tag: String, source_checker: Dependabot::GitCommitChecker)
             .returns(T.nilable(String))
         end
-        def date_tag_for_current_ref(ref, reference_tag)
-          return ref if date_tag_version(ref)
-
-          commit = full_commit_for(ref)
-          return unless commit
-
-          @tag_ref_resolver.tag_for_commit(commit, reference_tag)
+        def date_tag_for_current_ref(ref, reference_tag, source_checker)
+          @tag_ref_resolver.date_tag_for_ref(ref, reference_tag, source_checker)
         end
 
         sig do

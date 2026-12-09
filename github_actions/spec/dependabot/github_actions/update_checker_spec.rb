@@ -876,7 +876,8 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
     let(:comparator) do
       instance_double(
         Dependabot::GithubActions::UpdateChecker::VersionComparator,
-        downgrade_commit?: false
+        downgrade_commit?: false,
+        date_tag?: false
       )
     end
 
@@ -1113,6 +1114,26 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
 
       it "does not compare a date-tagged commit against a semantic-version tag" do
         expect(comparator.downgrade_commit?(target_commit, "v1.1.0", source_checker)).to be(false)
+      end
+
+      context "when a full SHA ends with digits that look like a date" do
+        let(:current_commit) { "#{'a' * 32}20250101" }
+        let(:git_metadata_fetcher) do
+          instance_double(
+            Dependabot::GitMetadataFetcher,
+            refs_for_upload_pack: [],
+            tags_for_upload_pack: [
+              Dependabot::GitRef.new(name: "20240101", commit_sha: current_commit),
+              Dependabot::GitRef.new(name: "20240201", commit_sha: target_commit)
+            ]
+          )
+        end
+
+        it "compares the dates of the SHA's tags rather than its digits" do
+          release = Dependabot::GitTagDetails.new(tag: "20240201", commit_sha: target_commit)
+
+          expect(comparator.downgrade?(release, current_commit, source_checker)).to be(false)
+        end
       end
     end
 
@@ -1819,6 +1840,88 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
         end
       end
 
+      context "when a numeric short SHA is pinned to a date tag" do
+        let(:reference) { "20250101" }
+        let(:current_commit) { "#{reference}#{'a' * 32}" }
+        let(:dependency) do
+          Dependabot::Dependency.new(
+            name: dependency_name,
+            version: nil,
+            package_manager: "github_actions",
+            requirements: [{
+              requirement: nil,
+              groups: [],
+              file: ".github/workflows/workflow.yml",
+              source: dependency_source,
+              metadata: { declaration_string: "#{dependency_name}@#{reference}" }
+            }]
+          )
+        end
+        let(:security_advisories) do
+          [
+            Dependabot::SecurityAdvisory.new(
+              dependency_name: dependency_name,
+              package_manager: "github_actions",
+              vulnerable_versions: [Dependabot::GithubActions::Requirement.new("< 20250101")]
+            )
+          ]
+        end
+        let(:old_fix) { release_candidate("20240201", "b" * 40) }
+        let(:new_fix) { release_candidate("20240301", "c" * 40) }
+        let(:finder) do
+          instance_double(
+            Dependabot::GithubActions::UpdateChecker::LatestVersionFinder,
+            lowest_security_fix_release: old_fix
+          )
+        end
+        let(:source_checker) do
+          instance_double(
+            Dependabot::GitCommitChecker,
+            git_dependency?: true,
+            pinned_ref_looks_like_commit_sha?: true,
+            pinned_ref_looks_like_version?: false,
+            ref_looks_like_commit_sha?: true,
+            dependency_source_details: double(ref: reference)
+          )
+        end
+        let(:git_metadata_fetcher) do
+          instance_double(
+            Dependabot::GitMetadataFetcher,
+            refs_for_upload_pack: [Dependabot::GitRef.new(name: reference, commit_sha: current_commit)],
+            tags_for_upload_pack: [
+              Dependabot::GitRef.new(name: "20240101", commit_sha: current_commit),
+              Dependabot::GitRef.new(name: "20240201", commit_sha: "b" * 40),
+              Dependabot::GitRef.new(name: "20240301", commit_sha: "c" * 40)
+            ]
+          )
+        end
+        let(:git_helper) do
+          double(git_commit_checker: source_checker, git_commit_checker_for: source_checker)
+        end
+        let(:newer_finder) do
+          instance_double(
+            Dependabot::GithubActions::UpdateChecker::LatestVersionFinder,
+            lowest_security_fix_release: new_fix
+          )
+        end
+
+        before do
+          allow(checker).to receive_messages(
+            git_helper: git_helper,
+            git_metadata_fetcher: git_metadata_fetcher,
+            latest_version_finder: finder,
+            vulnerable?: true
+          )
+          allow(checker).to receive(:latest_version_finder_for) do |_source, ref: nil, **_options|
+            ref == "20240101" ? newer_finder : finder
+          end
+        end
+
+        it "resolves the SHA's date tag before checking whether it is vulnerable" do
+          expect(updated_requirements.first.source_string("ref")).to eq("20240301")
+        end
+      end
+
       context "when a vulnerable SHA has tags in multiple version streams" do
         let(:reference) { "a" * 40 }
         let(:dependency) do
@@ -2054,12 +2157,104 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
             vulnerable?: true
           )
           allow(checker).to receive(:latest_version_finder_for) do |_source, ref: nil, **_options|
-            ref == "release-2.0.0" ? finder : wrong_finder
+            ref == "2.0.0" ? finder : wrong_finder
           end
         end
 
         it "preserves the source prefix for security fix selection" do
           expect(updated_requirements.first.source_string("ref")).to eq("release-2.0.1")
+          expect(checker).to have_received(:latest_version_finder_for).with(
+            dependency_source,
+            ref: "2.0.0",
+            minimum_version: Dependabot::GithubActions::Version.new("2.0.0")
+          )
+        end
+      end
+
+      context "when a numeric short SHA has a prefixed version tag" do
+        let(:reference) { "12345678" }
+        let(:current_commit) { "#{reference}#{'a' * 32}" }
+        let(:dependency) do
+          Dependabot::Dependency.new(
+            name: dependency_name,
+            version: nil,
+            package_manager: "github_actions",
+            requirements: [{
+              requirement: nil,
+              groups: [],
+              file: ".github/workflows/workflow.yml",
+              source: dependency_source,
+              metadata: { declaration_string: "#{dependency_name}@#{reference}" }
+            }]
+          )
+        end
+        let(:security_advisories) do
+          [
+            Dependabot::SecurityAdvisory.new(
+              dependency_name: dependency_name,
+              package_manager: "github_actions",
+              vulnerable_versions: [Dependabot::GithubActions::Requirement.new("< 2.1.0")]
+            )
+          ]
+        end
+        let(:old_fix) { release_candidate("release-2.0.0", current_commit) }
+        let(:new_fix) { release_candidate("release-2.1.0", "b" * 40) }
+        let(:finder) do
+          instance_double(
+            Dependabot::GithubActions::UpdateChecker::LatestVersionFinder,
+            lowest_security_fix_release: old_fix
+          )
+        end
+        let(:source_checker) do
+          instance_double(
+            Dependabot::GitCommitChecker,
+            git_dependency?: true,
+            pinned_ref_looks_like_commit_sha?: true,
+            pinned_ref_looks_like_version?: false,
+            ref_looks_like_commit_sha?: true,
+            dependency_source_details: double(ref: reference)
+          )
+        end
+        let(:git_metadata_fetcher) do
+          instance_double(
+            Dependabot::GitMetadataFetcher,
+            refs_for_upload_pack: [Dependabot::GitRef.new(name: reference, commit_sha: current_commit)],
+            tags_for_upload_pack: [
+              Dependabot::GitRef.new(name: "release-2.0.0", commit_sha: current_commit),
+              Dependabot::GitRef.new(name: "release-2.1.0", commit_sha: "b" * 40),
+              Dependabot::GitRef.new(name: "exec-8.0.0", commit_sha: current_commit)
+            ]
+          )
+        end
+        let(:git_helper) do
+          double(git_commit_checker: source_checker, git_commit_checker_for: source_checker)
+        end
+        let(:newer_finder) do
+          instance_double(
+            Dependabot::GithubActions::UpdateChecker::LatestVersionFinder,
+            lowest_security_fix_release: new_fix
+          )
+        end
+
+        before do
+          allow(checker).to receive_messages(
+            git_helper: git_helper,
+            git_metadata_fetcher: git_metadata_fetcher,
+            latest_version_finder: finder,
+            vulnerable?: true
+          )
+          allow(checker).to receive(:latest_version_finder_for) do |source, ref: nil, **_options|
+            source[:ref] == "release-2.0.0" && ref == "2.0.0" ? newer_finder : finder
+          end
+        end
+
+        it "uses the matching prefixed tag to scope the security finder" do
+          expect(updated_requirements.first.source_string("ref")).to eq("release-2.1.0")
+          expect(checker).to have_received(:latest_version_finder_for).with(
+            dependency_source.merge(ref: "release-2.0.0"),
+            ref: "2.0.0",
+            minimum_version: Dependabot::GithubActions::Version.new("2.0.0")
+          )
         end
       end
 
@@ -2219,9 +2414,12 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
         end
       end
 
-      context "when a short SHA has only date tags and its candidate is filtered" do
+      context "when a short SHA has date tags and a separate branch head" do
         let(:reference) { "aaaaaaaa" }
         let(:candidate_commit) { "b" * 40 }
+        let(:branch_head) { "d" * 40 }
+        let(:current_commit) { "a" * 40 }
+        let(:ignored_versions) { [] }
         let(:dependency) do
           Dependabot::Dependency.new(
             name: dependency_name,
@@ -2236,13 +2434,6 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
             }]
           )
         end
-        let(:candidate_release) do
-          Dependabot::GitTagDetails.new(
-            tag: "20250101",
-            version: Dependabot::GithubActions::Version.new("20250101"),
-            commit_sha: candidate_commit
-          )
-        end
         let(:source_checker) do
           instance_double(
             Dependabot::GitCommitChecker,
@@ -2254,43 +2445,53 @@ RSpec.describe Dependabot::GithubActions::UpdateChecker do
             dependency_source_details: double(ref: reference)
           )
         end
-        let(:finder) do
-          instance_double(
-            Dependabot::GithubActions::UpdateChecker::LatestVersionFinder,
-            latest_version_tag: candidate_release,
-            latest_release_version: Dependabot::GithubActions::Version.new("20250101"),
-            latest_version_tag_respecting_cooldown: candidate_release,
-            version_without_release_tag?: false
-          )
-        end
-        let(:git_metadata_fetcher) do
-          instance_double(
-            Dependabot::GitMetadataFetcher,
-            refs_for_upload_pack: [
-              Dependabot::GitRef.new(name: "refs/tags/20240101", commit_sha: "a" * 40),
-              Dependabot::GitRef.new(name: "refs/tags/20250101", commit_sha: candidate_commit)
-            ],
-            tags_for_upload_pack: [
-              Dependabot::GitRef.new(name: "20240101", commit_sha: "a" * 40),
-              Dependabot::GitRef.new(name: "20250101", commit_sha: candidate_commit)
-            ]
-          )
+        let(:upload_pack_body) do
+          pkt_line = ->(line) { format("%04x", line.bytesize + 4) + line }
+          [
+            pkt_line.call("# service=git-upload-pack\n"),
+            "0000",
+            pkt_line.call(
+              "#{branch_head} HEAD\0multi_ack thin-pack side-band side-band-64k ofs-delta " \
+              "symref=HEAD:refs/heads/main\n"
+            ),
+            pkt_line.call("#{branch_head} refs/heads/main\n"),
+            pkt_line.call("#{current_commit} refs/tags/20240101\n"),
+            pkt_line.call("#{candidate_commit} refs/tags/20250101\n"),
+            "0000"
+          ].join
         end
         let(:git_helper) do
           double(git_commit_checker: source_checker, git_commit_checker_for: source_checker)
         end
 
         before do
+          stub_request(:get, service_pack_url).to_return(
+            status: 200,
+            body: upload_pack_body,
+            headers: { "content-type" => "application/x-git-upload-pack-advertisement" }
+          )
+          allow(Dependabot::GithubActions::ContainingBranchFinder).to receive(:find).and_return("main")
+          allow(Dependabot::GithubActions::RepositoryCloner).to receive(:clone)
+          allow(Dir).to receive(:chdir).and_yield
           allow(checker).to receive_messages(
             git_helper: git_helper,
-            git_metadata_fetcher: git_metadata_fetcher,
-            latest_version_finder: finder
+            latest_version: Dependabot::GithubActions::Version.new("20250101")
           )
-          allow(checker).to receive(:latest_commit_for_pinned_ref).and_return("d" * 40)
+          allow(checker).to receive(:git_metadata_fetcher).and_call_original
+          allow(checker).to receive(:latest_version_finder).and_call_original
         end
 
-        it "selects the tag commit rather than bypassing candidate filters" do
+        it "selects the date-tag commit instead of the containing branch head" do
           expect(updated_requirements.first.source_string("ref")).to eq(candidate_commit)
+          expect(updated_requirements.first.source_string("ref")).not_to eq(branch_head)
+        end
+
+        context "when the newer date tag is ignored" do
+          let(:ignored_versions) { [">= 20250101"] }
+
+          it "does not update to the containing branch head" do
+            expect(updated_requirements.first.source_string("ref")).to eq(reference)
+          end
         end
       end
     end

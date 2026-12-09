@@ -143,6 +143,22 @@ module Dependabot
           )
         end
 
+        sig { returns(T.nilable(Dependabot::GitTagDetails)) }
+        def latest_date_tag_respecting_cooldown
+          return @latest_date_tag_respecting_cooldown if defined?(@latest_date_tag_respecting_cooldown)
+
+          @latest_date_tag_respecting_cooldown = T.let(
+            begin
+              latest_tag = available_latest_version_tag
+              if latest_release_version.is_a?(String) && latest_tag && date_tag?(latest_tag.tag)
+                version = cooldown_filter(latest_tag.version)
+                tag_for_version(version) if version.is_a?(Dependabot::Version)
+              end
+            end,
+            T.nilable(Dependabot::GitTagDetails)
+          )
+        end
+
         sig { params(tag: T.nilable(Dependabot::GitTagDetails)).returns(T::Boolean) }
         def version_without_release_tag?(tag)
           tag.nil? && latest_release_version.is_a?(Dependabot::Version)
@@ -199,6 +215,12 @@ module Dependabot
             T.must(package_details_fetcher).latest_version_tag,
             T.nilable(Dependabot::GitTagDetails)
           )
+        end
+
+        sig { params(tag: String).returns(T::Boolean) }
+        def date_tag?(tag)
+          version = tag.match(Dependabot::GitCommitChecker::VERSION_REGEX)&.[](:version)
+          !!(version && version.match?(VersionComparator::DATE_TAG_VERSION_REGEX))
         end
 
         sig { override.returns(T::Boolean) }

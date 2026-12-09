@@ -38,7 +38,11 @@ module Dependabot
         end
         if source && current_ref &&
            (version_comparator.date_tag?(current_ref) || source_checker.pinned_ref_looks_like_commit_sha?)
-          date_ref = version_comparator.date_tag_for_current_ref(current_ref, lowest_fix.details.tag)
+          date_ref = version_comparator.date_tag_for_current_ref(
+            current_ref,
+            lowest_fix.details.tag,
+            source_checker
+          )
           return security_update_for_date_ref(source, current_ref, date_ref, source_checker) if date_ref
         end
 
@@ -73,9 +77,10 @@ module Dependabot
 
         source_ref = security_finder_ref(current_version, current_ref, release_tag, source_checker)
         finder_source = security_finder_source(source, current_ref, source_ref)
+        finder_ref = version_class.correct?(source_ref) ? source_ref : current_version.to_s
         source_finder = latest_version_finder_for(
           finder_source,
-          ref: source_ref,
+          ref: finder_ref,
           minimum_version: version_class.new(current_version.to_s)
         )
         new_tag = source_finder.lowest_security_fix_release
@@ -111,7 +116,7 @@ module Dependabot
           .returns(GitSource)
       end
       def security_finder_source(source, current_ref, source_ref)
-        return source if source_ref == current_ref || (current_ref && version_class.correct?(current_ref))
+        return source if source_ref == current_ref
 
         source.merge(ref: source_ref)
       end

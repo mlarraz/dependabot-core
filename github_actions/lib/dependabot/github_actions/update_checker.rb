@@ -348,15 +348,16 @@ module Dependabot
         updated
       end
 
-      sig do
-        params(source_checker: Dependabot::GitCommitChecker, finder: LatestVersionFinder)
-          .returns(T.nilable(String))
-      end
+      sig { params(source_checker: Dependabot::GitCommitChecker, finder: LatestVersionFinder).returns(T.nilable(String)) }
       def latest_commit_sha(source_checker, finder)
         latest_tag = finder.latest_version_tag
         return unless latest_tag
 
-        if !source_checker.local_tag_for_pinned_sha && (latest = finder.latest_release_version).is_a?(String)
+        latest = latest_release_for_unpinned_sha(source_checker, finder)
+        if latest
+          date_tag_selected, date_tag_commit = latest_commit_for_date_tag(source_checker, finder, latest_tag)
+          return date_tag_commit if date_tag_selected
+
           return if version_comparator.downgrade_commit?(latest, latest_tag.tag, source_checker)
 
           return latest
@@ -369,6 +370,40 @@ module Dependabot
         return new_tag&.commit_sha if tag_resolvable_sha?(source_checker, new_tag)
 
         latest_commit_for_pinned_ref
+      end
+
+      sig do
+        params(source_checker: Dependabot::GitCommitChecker, finder: LatestVersionFinder)
+          .returns(T.nilable(String))
+      end
+      def latest_release_for_unpinned_sha(source_checker, finder)
+        return if source_checker.local_tag_for_pinned_sha
+
+        latest = finder.latest_release_version
+        latest if latest.is_a?(String)
+      end
+
+      sig do
+        params(
+          source_checker: Dependabot::GitCommitChecker,
+          finder: LatestVersionFinder,
+          latest_tag: Dependabot::GitTagDetails
+        )
+          .returns([T::Boolean, T.nilable(String)])
+      end
+      def latest_commit_for_date_tag(source_checker, finder, latest_tag)
+        return [false, nil] unless version_comparator.date_tag?(latest_tag.tag)
+
+        selected_tag = finder.latest_date_tag_respecting_cooldown
+        return [false, nil] unless selected_tag
+        return [false, nil] unless tag_resolvable_sha?(source_checker, selected_tag)
+
+        current_ref = source_checker.dependency_source_details&.ref
+        return [true, current_ref] if current_ref &&
+                                      version_comparator.same_commit?(current_ref, selected_tag.commit_sha)
+        return [true, nil] if version_comparator.downgrade?(selected_tag, nil, source_checker)
+
+        [true, selected_tag.commit_sha]
       end
 
       sig do

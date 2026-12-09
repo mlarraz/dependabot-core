@@ -61,13 +61,15 @@ RSpec.describe Dependabot::GithubActions::Package::PackageDetailsFetcher do
   let(:raise_on_ignored) { false }
   let(:ignored_versions) { [] }
   let(:security_advisories) { [] }
+  let(:minimum_version) { nil }
   let(:fetcher) do
     described_class.new(
       dependency: dependency,
       credentials: credentials,
       security_advisories: security_advisories,
       ignored_versions: ignored_versions,
-      raise_on_ignored: raise_on_ignored
+      raise_on_ignored: raise_on_ignored,
+      minimum_version: minimum_version
     )
   end
 
@@ -368,6 +370,17 @@ RSpec.describe Dependabot::GithubActions::Package::PackageDetailsFetcher do
             commit_sha: "d0b521928fa734513b5cd9c7d9d8e09db50e884a",
             tag_sha: "d0b521928fa734513b5cd9c7d9d8e09db50e884a" }
         )
+      end
+
+      context "when a minimum version is provided" do
+        let(:minimum_version) { Dependabot::GithubActions::Version.new("1.5.0") }
+
+        it "excludes safe tags below the minimum version" do
+          expect(lowest_security_fix_version&.details).to have_attributes(
+            tag: "v2",
+            version: Dependabot::GithubActions::Version.new("2.0.0")
+          )
+        end
       end
     end
 

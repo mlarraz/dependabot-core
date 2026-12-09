@@ -38,6 +38,22 @@ module Dependabot
         end
 
         sig do
+          params(
+            ref: String,
+            reference_tag: String,
+            source_checker: Dependabot::GitCommitChecker
+          ).returns(T.nilable(String))
+        end
+        def date_tag_for_ref(ref, reference_tag, source_checker)
+          return ref if date_tag_version(ref) && !source_checker.pinned_ref_looks_like_commit_sha?
+
+          commit = full_commit_for(ref)
+          return unless commit
+
+          tag_for_commit(commit, reference_tag)
+        end
+
+        sig do
           params(commit: T.nilable(String), reference_tag: String, version: Gem::Version)
             .returns(T.nilable(String))
         end
@@ -93,6 +109,15 @@ module Dependabot
           return unless version_match
 
           T.must(tag[0...version_match.begin(:version)]).sub(/[vV]\z/, "")
+        end
+
+        sig { params(ref: String).returns(T.nilable(String)) }
+        def full_commit_for(ref)
+          return ref if ref.length == 40
+
+          commits = @git_metadata_fetcher.refs_for_upload_pack.filter_map(&:commit_sha)
+          matches = commits.select { |sha| sha.start_with?(ref) }.uniq
+          matches.first if matches.one?
         end
       end
     end
