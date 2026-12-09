@@ -459,15 +459,40 @@ module Dependabot
             dependency_files: dependency_files,
             credentials: credentials,
             dependency: dependency,
-            additional_requirement_files: dependency_constraint_files
+            additional_requirement_files: registry_requirement_files
           ).registry_urls
 
           @registry_json_urls =
             package_registry_urls
             .map { |url| url.sub(%r{/simple/?$}i, "/pypi/") }
             .uniq
+        rescue Dependabot::PrivateSourceAuthenticationFailure
+          Dependabot.logger.warn("Unable to resolve python dependency metadata registries")
+          @registry_json_urls = []
+        end
 
-          @registry_json_urls
+        sig { returns(T::Array[Dependabot::DependencyFile]) }
+        def registry_requirement_files
+          requirement_paths = requirement_files_for_dependency
+          files = dependency_constraint_files
+          files.concat(
+            requirement_constraint_declaration_files.flat_map { |file| included_requirement_files(file) }
+          )
+          files.concat(constraint_files_reaching(requirement_paths))
+          files.uniq
+        end
+
+        sig { params(requirement_paths: T::Array[String]).returns(T::Array[Dependabot::DependencyFile]) }
+        def constraint_files_reaching(requirement_paths)
+          return [] if requirement_paths.empty?
+
+          files_by_path = dependency_files.to_h { |file| [normalize_path(file.name), file] }
+          constraints_files.flat_map do |constraint_path|
+            included_paths = with_nested_constraints([constraint_path])
+            next [] unless included_paths.any? { |path| requirement_paths.include?(path) }
+
+            included_paths.filter_map { |path| files_by_path[path] }
+          end
         end
 
         sig { params(metadata: Metadata).returns([T::Array[String], T::Boolean]) }

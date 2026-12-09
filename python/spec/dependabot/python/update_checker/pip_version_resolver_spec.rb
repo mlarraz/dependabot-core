@@ -190,6 +190,65 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
       end
     end
 
+    context "when a nested constraints file inherits an index from its parent" do
+      let(:dependency_files) do
+        [
+          Dependabot::DependencyFile.new(
+            name: "constraints.txt",
+            content: "--extra-index-url https://private.example/simple/\n-c nested/pins.txt\n"
+          ),
+          Dependabot::DependencyFile.new(
+            name: "nested/pins.txt",
+            content: "requests==2.31.0\ndjango==1.2.4\n"
+          ),
+          python_version_file
+        ]
+      end
+      let(:dependency_requirements) do
+        [{ file: "nested/pins.txt", requirement: "==1.2.4", groups: [], source: nil }]
+      end
+
+      before do
+        stub_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/").to_return(status: 404)
+        stub_request(:get, "https://private.example/pypi/requests/2.31.0/json/")
+          .to_return(status: 200, body: { info: { requires_dist: ["django<2"] } }.to_json)
+      end
+
+      it "includes the parent index when checking peer-pin metadata" do
+        expect(latest_resolvable_version).to be_nil
+        expect(a_request(:get, "https://private.example/pypi/requests/2.31.0/json/")).to have_been_made
+      end
+    end
+
+    context "when a constraints index has an unresolved environment variable" do
+      let(:constraints_content) do
+        "--extra-index-url https://${PRIVATE_INDEX}/simple/\ndjango==1.2.4\nrequests==2.31.0\n"
+      end
+
+      it "allows normal and security updates when metadata registry discovery fails" do
+        allow(Dependabot.logger).to receive(:warn).and_call_original
+
+        expect(latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
+        security_resolver = described_class.new(
+          dependency: dependency,
+          dependency_files: dependency_files,
+          credentials: credentials,
+          ignored_versions: ignored_versions,
+          security_advisories: [
+            Dependabot::SecurityAdvisory.new(
+              dependency_name: dependency_name,
+              package_manager: "pip",
+              vulnerable_versions: [Dependabot::Python::Requirement.new("<= 2.1.0")]
+            )
+          ]
+        )
+
+        expect(security_resolver.lowest_resolvable_security_fix_version).to eq(Gem::Version.new("2.1.1"))
+        expect(Dependabot.logger).to have_received(:warn)
+          .with("Unable to resolve python dependency metadata registries").at_least(:once)
+      end
+    end
+
     it "checks each supported pin format before accepting an incompatible update", :aggregate_failures do
       pin_formats.each do |pin, version|
         constraints_file.content = "django==1.2.4\n#{pin}\n"
@@ -558,8 +617,12 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
     end
 
     it "allows updates on failed constraints-only metadata lookups without caching the failure" do
+      metadata_request_count = 0
       stub_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/")
-        .to_return({ status: 503 }, { status: 200, body: { info: { requires_dist: [] } }.to_json })
+        .to_return do
+          metadata_request_count += 1
+          metadata_request_count == 1 ? { status: 503 } : { status: 200, body: { info: { requires_dist: [] } }.to_json }
+        end
       other_resolver = described_class.new(
         dependency: dependency,
         dependency_files: dependency_files,
@@ -570,6 +633,7 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
 
       expect(latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
       expect(other_resolver.latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
+      expect(metadata_request_count).to eq(2)
     end
 
     it "allows updates when metadata for a constraints-only pin is unavailable" do
@@ -615,6 +679,12 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
           .to_return(status: 403, body: "Forbidden")
 
         expect(latest_resolvable_version).to be_nil
+      end
+
+      it "continues to block normal and security updates when registry discovery fails" do
+        constraints_file.content = "--extra-index-url https://${PRIVATE_INDEX}/simple/\nrequests==2.31.0\n"
+        expect(latest_resolvable_version).to be_nil
+        expect(resolver.lowest_resolvable_security_fix_version).to be_nil
       end
     end
 
