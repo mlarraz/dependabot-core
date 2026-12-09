@@ -70,6 +70,51 @@ RSpec.shared_examples "a pip resolver reading pyproject constraints" do
     end
   end
 
+  [
+    "python_version >= '3.10' and extra == 'legacy'",
+    "not (python_version < '3.10')",
+    "python_version in '3.10, 3.11'",
+    "python_version >= '3.10' and extra == 'legacy # --hash=sha256:abc'"
+  ].each do |marker|
+    context "with the applicable marker #{marker.inspect}" do
+      let(:pyproject_content) { super().sub("python_version >= '3.10'", marker) }
+
+      it "preserves pyproject markers for compatibility evaluation" do
+        expect(resolver.latest_resolvable_version).to be_nil
+        expect(resolver.lowest_resolvable_security_fix_version).to be_nil
+      end
+
+      context "when the pin is in a constraints file with hashes and a comment" do
+        let(:pyproject_content) { "" }
+        let(:requirements_file) do
+          Dependabot::DependencyFile.new(
+            name: "constraints.txt",
+            content: "requests==2.31.0; #{marker} --hash=sha256:abc # pinned package\n"
+          )
+        end
+
+        it "removes options and comments without altering the marker" do
+          expect(resolver.latest_resolvable_version).to be_nil
+          expect(resolver.lowest_resolvable_security_fix_version).to be_nil
+        end
+      end
+    end
+  end
+
+  context "with an excluded marker followed by hashes and a comment" do
+    let(:pyproject_content) { "" }
+    let(:requirements_file) do
+      Dependabot::DependencyFile.new(
+        name: "constraints.txt",
+        content: "requests==2.31.0; python_version < '3.0' --hash=sha256:abc # python_version >= '3.10'\n"
+      )
+    end
+
+    it "does not evaluate the hash or comment as part of the marker" do
+      expect(resolver.latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
+    end
+  end
+
   ["project = false", "[project]\ndependencies = false"].each do |content|
     context "with a malformed project container #{content.inspect}" do
       let(:pyproject_content) { content }

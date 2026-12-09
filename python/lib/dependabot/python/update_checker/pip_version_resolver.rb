@@ -30,7 +30,7 @@ module Dependabot
       class PipVersionResolver
         extend T::Sig
 
-        MetadataCache = T.type_alias { T::Hash[String, String] }
+        MetadataCache = T.type_alias { T::Hash[String, [Integer, String]] }
         @metadata_caches = T.let({}, T::Hash[Integer, [WeakRef, MetadataCache]])
         @metadata_cache_mutex = T.let(Mutex.new, Thread::Mutex)
 
@@ -51,10 +51,10 @@ module Dependabot
 
             cache = scope[1]
             cached = cache[key]
-            return Excon::Response.new(status: 200, body: cached) if cached
+            return Excon::Response.new(status: cached[0], body: cached[1]) if cached
 
             response = Dependabot::RegistryClient.get(url: url)
-            cache[key] = response.body if response.status == 200
+            cache[key] = [response.status, response.body] if [200, 404].include?(response.status)
             response
           end
         end
@@ -266,14 +266,14 @@ module Dependabot
 
         sig { params(entry: String).returns(T.nilable([String, String])) }
         def pinned_dependency_from(entry)
-          parsed = entry.strip.match(
+          requirement_string, marker = split_requirement_and_marker(strip_pin_options(entry))
+          return nil unless requirement_string && marker_satisfied_for_python?(marker)
+
+          parsed = requirement_string.match(
             /\A#{RequirementParser::NAME_WITH_EXTRAS}\s*
-              (?<requirements>\(\s*===?\s*[^\s()]+\s*\)|===?\s*[^\s;\#]+)
-              \s*(;\s*(?<markers>#{RequirementParser::MARKER_EXPR}))?
-              \s*(?:--hash(?:=|\s+)\S+\s*)*(?:\#.*)?\z/xo
+              (?<requirements>\(\s*===?\s*[^\s()]+\s*\)|===?\s*[^\s;\#]+)\z/xo
           )
           return nil unless parsed
-          return nil unless marker_satisfied_for_python?(parsed[:markers])
 
           requirement = T.must(parsed[:requirements]).delete_prefix("(").delete_suffix(")").strip
           pin = requirement.match(/\A(?<operator>===|==)\s*(?<version>\S+)\z/)
@@ -286,6 +286,13 @@ module Dependabot
           return nil if dep_name == NameNormaliser.normalise(dependency.name)
 
           [dep_name, version]
+        end
+
+        sig { params(entry: String).returns(String) }
+        def strip_pin_options(entry)
+          entry.gsub(/'[^']*'|"[^"]*"|(?:\A|\s+)(?:--hash(?:=|\s+)\S+|\#.*$)/) do |token|
+            token.start_with?("'", '"') ? token : ""
+          end
         end
 
         sig { returns(T::Array[Dependabot::DependencyFile]) }

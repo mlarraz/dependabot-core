@@ -268,6 +268,22 @@ RSpec.describe Dependabot::Python::UpdateChecker::PipVersionResolver do
       expect(a_request(:get, "https://other.example/pypi/requests/2.31.0/json/")).to have_been_made.once
     end
 
+    it "caches unsupported metadata responses across resolvers without changing their status" do
+      stub_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/")
+        .to_return(status: 404, body: "Not Found")
+      other_resolver = described_class.new(
+        dependency: dependency,
+        dependency_files: dependency_files,
+        credentials: credentials,
+        ignored_versions: ignored_versions,
+        security_advisories: security_advisories
+      )
+
+      expect(latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
+      expect(other_resolver.latest_resolvable_version).to eq(Gem::Version.new("3.2.4"))
+      expect(a_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/")).to have_been_made.once
+    end
+
     it "does not cache failed registry responses across resolvers" do
       stub_request(:get, "https://pypi.org/pypi/requests/2.31.0/json/")
         .to_return({ status: 503 }, { status: 200, body: { info: { requires_dist: [] } }.to_json })
