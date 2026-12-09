@@ -28,9 +28,19 @@ module Dependabot
           source_checker: source_checker
         )
         if current_version && source
-          return security_update_for_version(current_version, source, current_ref, source_checker)
+          return security_update_for_version(
+            current_version,
+            source,
+            current_ref,
+            lowest_fix.details.tag,
+            source_checker
+          )
         end
-        return security_update_for_date_ref(source, current_ref, source_checker) if date_tag_ref?(source, current_ref)
+        if source && current_ref &&
+           (version_comparator.date_tag?(current_ref) || source_checker.pinned_ref_looks_like_commit_sha?)
+          date_ref = version_comparator.date_tag_for_current_ref(current_ref, lowest_fix.details.tag)
+          return security_update_for_date_ref(source, current_ref, date_ref, source_checker) if date_ref
+        end
 
         [true, ref_for_release(lowest_fix.details, current_ref: current_ref, source_checker: source_checker)]
       end
@@ -53,20 +63,18 @@ module Dependabot
           current_version: Gem::Version,
           source: GitSource,
           current_ref: T.nilable(String),
+          release_tag: String,
           source_checker: Dependabot::GitCommitChecker
         ).returns([T::Boolean, T.nilable(String)])
       end
-      def security_update_for_version(current_version, source, current_ref, source_checker)
+      def security_update_for_version(current_version, source, current_ref, release_tag, source_checker)
         version = version_class.new(current_version.to_s)
         return [true, nil] unless security_advisories.any? { |advisory| advisory.vulnerable?(version) }
 
-        source_ref = if current_ref && version_class.correct?(current_ref)
-                       current_ref
-                     else
-                       version.to_s
-                     end
+        source_ref = security_finder_ref(current_version, current_ref, release_tag, source_checker)
+        finder_source = security_finder_source(source, current_ref, source_ref)
         source_finder = latest_version_finder_for(
-          source,
+          finder_source,
           ref: source_ref,
           minimum_version: version_class.new(current_version.to_s)
         )
@@ -81,25 +89,53 @@ module Dependabot
 
       sig do
         params(
-          source: T.nilable(GitSource),
-          current_ref: T.nilable(String)
-        ).returns(T::Boolean)
+          current_version: Gem::Version,
+          current_ref: T.nilable(String),
+          release_tag: String,
+          source_checker: Dependabot::GitCommitChecker
+        ).returns(String)
       end
-      def date_tag_ref?(source, current_ref)
-        return false unless source && current_ref
+      def security_finder_ref(current_version, current_ref, release_tag, source_checker)
+        return current_ref if current_ref && version_class.correct?(current_ref)
 
-        version_comparator.date_tag?(current_ref)
+        if current_ref && source_checker.pinned_ref_looks_like_commit_sha?
+          version_comparator.version_tag_for_current_ref(current_ref, release_tag, current_version) ||
+            current_version.to_s
+        else
+          current_version.to_s
+        end
+      end
+
+      sig do
+        params(source: GitSource, current_ref: T.nilable(String), source_ref: String)
+          .returns(GitSource)
+      end
+      def security_finder_source(source, current_ref, source_ref)
+        return source if source_ref == current_ref || (current_ref && version_class.correct?(current_ref))
+
+        source.merge(ref: source_ref)
       end
 
       sig do
         params(
-          source: T.nilable(GitSource),
+          source: GitSource,
           current_ref: T.nilable(String),
+          date_ref: T.nilable(String),
           source_checker: Dependabot::GitCommitChecker
         ).returns([T::Boolean, T.nilable(String)])
       end
-      def security_update_for_date_ref(source, current_ref, source_checker)
-        source_finder = latest_version_finder_for(T.must(source), ref: T.must(current_ref))
+      def security_update_for_date_ref(source, current_ref, date_ref, source_checker)
+        return [true, nil] unless date_ref
+
+        date_version = date_ref.match(Dependabot::GitCommitChecker::VERSION_REGEX)&.[](:version)
+        return [true, nil] unless date_version
+
+        finder_source = if source_checker.pinned_ref_looks_like_commit_sha?
+                          source.merge(ref: date_ref)
+                        else
+                          source
+                        end
+        source_finder = latest_version_finder_for(finder_source, ref: date_version)
         source_fix = source_finder.lowest_security_fix_release
         return [true, nil] unless source_fix
 

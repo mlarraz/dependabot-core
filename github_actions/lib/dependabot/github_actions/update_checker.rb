@@ -25,6 +25,7 @@ module Dependabot
       require_relative "update_checker/latest_version_finder"
       require_relative "update_checker/latest_version_finder_factory"
       require_relative "update_checker/security_update_ref"
+      require_relative "update_checker/tag_ref_resolver"
       require_relative "update_checker/version_comparator"
 
       sig { override.returns(T.nilable(T.any(String, Gem::Version))) }

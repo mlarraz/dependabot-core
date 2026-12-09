@@ -15,6 +15,10 @@ module Dependabot
         sig { params(git_metadata_fetcher: Dependabot::GitMetadataFetcher).void }
         def initialize(git_metadata_fetcher:)
           @git_metadata_fetcher = git_metadata_fetcher
+          @tag_ref_resolver = T.let(
+            TagRefResolver.new(git_metadata_fetcher: git_metadata_fetcher),
+            TagRefResolver
+          )
         end
 
         sig do
@@ -129,7 +133,7 @@ module Dependabot
             tag_name = tag_name_for_ref(tag.name, reference_tag)
             tag.commit_sha == commit &&
               tag_prefix(tag_name) == tag_prefix(reference_tag) &&
-              parsed_tag_version(tag_name)
+              (parsed_tag_version(tag_name) || date_tag_version(tag_name))
           end
         end
 
@@ -189,10 +193,34 @@ module Dependabot
           !date_tag_version(ref).nil?
         end
 
+        sig do
+          params(ref: String, reference_tag: String)
+            .returns(T.nilable(String))
+        end
+        def date_tag_for_current_ref(ref, reference_tag)
+          return ref if date_tag_version(ref)
+
+          commit = full_commit_for(ref)
+          return unless commit
+
+          @tag_ref_resolver.tag_for_commit(commit, reference_tag)
+        end
+
+        sig do
+          params(ref: String, reference_tag: String, version: Gem::Version)
+            .returns(T.nilable(String))
+        end
+        def version_tag_for_current_ref(ref, reference_tag, version)
+          @tag_ref_resolver.version_tag_for_commit(full_commit_for(ref), reference_tag, version)
+        end
+
         private
 
         sig { returns(Dependabot::GitMetadataFetcher) }
         attr_reader :git_metadata_fetcher
+
+        sig { returns(TagRefResolver) }
+        attr_reader :tag_ref_resolver
 
         sig do
           params(

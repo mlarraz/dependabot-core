@@ -43,7 +43,10 @@ module Dependabot
           @git_metadata_fetcher = git_metadata_fetcher
           @source_finders = T.let(
             {},
-            T::Hash[[T::Hash[Symbol, String], String], LatestVersionFinder]
+            T::Hash[
+              [T::Hash[Symbol, String], String, T.nilable(Dependabot::Version)],
+              LatestVersionFinder
+            ]
           )
         end
 
@@ -76,9 +79,8 @@ module Dependabot
         end
         def for_source(source, ref, minimum_version: nil)
           dependency = per_source_dependency(source, ref)
-          return build(dependency, minimum_version: minimum_version) if minimum_version
-
-          @source_finders[[source, ref]] ||= build(dependency)
+          @source_finders[[source, ref, minimum_version]] ||=
+            build(dependency, minimum_version: minimum_version)
         end
 
         private
